@@ -95,6 +95,44 @@ LauncherEntryAction resolveAppLauncherEntryAction({
   );
 }
 
+/// Keeps native launcher deliveries monotonic before applying their action.
+@visibleForTesting
+class LauncherEntrySequenceHandler {
+  int? lastSequence;
+
+  bool apply({
+    required int? sequence,
+    required LauncherEntryAction Function() resolveAction,
+    required VoidCallback cancelWidgetRoute,
+    required VoidCallback goHome,
+  }) {
+    if (sequence == null || sequence <= (lastSequence ?? 0)) return false;
+    lastSequence = sequence;
+    return applyLauncherEntry(
+      sequence: sequence,
+      resolveAction: resolveAction,
+      cancelWidgetRoute: cancelWidgetRoute,
+      goHome: goHome,
+    );
+  }
+}
+
+/// Dispatches a consume request only for the current submission.
+@visibleForTesting
+Future<bool> consumeCurrentHomeWidgetLaunch({
+  required ({int sequence, String? nativeToken})? submission,
+  required int currentSequence,
+  required Future<void> Function(Map<String, String>? arguments) consume,
+}) async {
+  if (submission == null || submission.sequence != currentSequence) {
+    return false;
+  }
+  // banned-ok: this is a one-time widget launch token, not an authentication secret.
+  final token = submission.nativeToken;
+  await consume(token == null ? null : {'launchToken': token});
+  return true;
+}
+
 /// Visible top-of-stack location used for widget-route arrival checks.
 ///
 /// `routeInformationProvider.value` is NOT reliable after an imperative
@@ -537,7 +575,8 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
   late final AppLifecycleListener _lifecycleListener;
   final _homeWidgetLaunchTracker = HomeWidgetLaunchTracker();
   int _homeWidgetSubmitSequence = 0;
-  int? _lastLauncherEntrySequence;
+  final _launcherEntrySequences = LauncherEntrySequenceHandler();
+  int? get _lastLauncherEntrySequence => _launcherEntrySequences.lastSequence;
   late final Future<bool> _initialLauncherEntryCheck;
   late Future<bool> _latestLauncherEntryCheck;
   late final Future<List<void>> _initialWidgetEntryChecks;
@@ -1534,13 +1573,8 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
       DiagLogger.log('LauncherEntry', 'take failed: ${error.runtimeType}');
       return false;
     }
-    if (!mounted ||
-        sequence == null ||
-        sequence <= (_lastLauncherEntrySequence ?? 0)) {
-      return false;
-    }
-    _lastLauncherEntrySequence = sequence;
-    return applyLauncherEntry(
+    if (!mounted) return false;
+    return _launcherEntrySequences.apply(
       sequence: sequence,
       resolveAction: () {
         final action = resolveAppLauncherEntryAction(
@@ -1580,24 +1614,24 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
     // The coordinator invokes consume synchronously on confirmation, before
     // any native await. Take the token of its submitted route, not a pending
     // tap that is still queued, so native can check which Intent it owns.
-    final submission = _activeHomeWidgetSubmission;
-    if (submission == null ||
-        submission.sequence != _homeWidgetSubmitSequence) {
-      return;
-    }
-    final nativeLaunchValue = submission.nativeToken;
-    DiagLogger.log(
-      'WidgetRoute',
-      'consumeHomeWidgetLaunch arrival_confirmed tagged=${nativeLaunchValue != null}',
+    await consumeCurrentHomeWidgetLaunch(
+      submission: _activeHomeWidgetSubmission,
+      currentSequence: _homeWidgetSubmitSequence,
+      consume: (arguments) async {
+        DiagLogger.log(
+          'WidgetRoute',
+          'consumeHomeWidgetLaunch arrival_confirmed tagged=${arguments != null}',
+        );
+        try {
+          await _settingsMethodChannel.invokeMethod<bool>(
+            'consumeHomeWidgetLaunch',
+            arguments,
+          );
+        } catch (e) {
+          debugPrint('App consumeHomeWidgetLaunch 무시: ${e.runtimeType}');
+        }
+      },
     );
-    try {
-      await _settingsMethodChannel.invokeMethod<bool>(
-        'consumeHomeWidgetLaunch',
-        nativeLaunchValue == null ? null : {'launchToken': nativeLaunchValue},
-      );
-    } catch (e) {
-      debugPrint('App consumeHomeWidgetLaunch 무시: ${e.runtimeType}');
-    }
   }
 
   /// warm-start fallback: widgetClicked 스트림이 유실된 경우 onResume에서 재확인

@@ -8,8 +8,13 @@ import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:planflow/app.dart'
-    show currentAppRouterLocation, resolveAppLauncherEntryAction;
+    show
+        LauncherEntrySequenceHandler,
+        consumeCurrentHomeWidgetLaunch,
+        currentAppRouterLocation,
+        resolveAppLauncherEntryAction;
 import 'package:planflow/core/constants.dart';
+import 'package:planflow/core/home_widget_launch_token.dart';
 import 'package:planflow/core/home_widget_route_coordinator.dart';
 import 'package:planflow/core/launcher_entry_policy.dart';
 import 'package:planflow/core/router.dart';
@@ -61,6 +66,100 @@ void main() {
       SharedPreferencesFeatureTourStore.completedKey: true,
       'feature_tour_tip_v1:voice': true,
     });
+  });
+
+  test('launcher sequence is handled once and a newer sequence is handled', () {
+    final handler = LauncherEntrySequenceHandler();
+    var homes = 0;
+    var cancellations = 0;
+    bool apply(int sequence) => handler.apply(
+          sequence: sequence,
+          resolveAction: () => LauncherEntryAction.goHome,
+          cancelWidgetRoute: () => cancellations++,
+          goHome: () => homes++,
+        );
+
+    expect(apply(1), isTrue);
+    expect(apply(1), isFalse);
+    expect(homes, 1);
+    expect(cancellations, 1);
+    expect(apply(2), isTrue);
+    expect(homes, 2);
+    expect(cancellations, 2);
+  });
+
+  testWidgets('cancelOnly launcher entry cancels a pending widget route',
+      (tester) async {
+    final coordinator = HomeWidgetRouteCoordinator(
+      readinessResolver: () => HomeWidgetRouteReadiness.notReady,
+      navigate: (_) => fail('pending route must not navigate'),
+      currentUri: () => Uri.parse(AppRoutes.home),
+      consume: (_) async => fail('pending route must not be consumed'),
+    );
+    addTearDown(coordinator.dispose);
+    final pending = coordinator.submitRoute(_oldWidgetRoute);
+    await tester.pump();
+    expect(coordinator.hasPendingRoute, isTrue);
+    var homes = 0;
+    final handled = LauncherEntrySequenceHandler().apply(
+      sequence: 1,
+      resolveAction: () => LauncherEntryAction.cancelOnly,
+      cancelWidgetRoute: coordinator.cancel,
+      goHome: () => homes++,
+    );
+    expect(handled, isTrue);
+    expect(coordinator.hasPendingRoute, isFalse);
+    expect(await pending, HomeWidgetRouteOutcome.cancelled);
+    expect(homes, 0);
+  });
+
+  test('new widget tap tokens reach the native consume payload', () async {
+    final tracker = HomeWidgetLaunchTracker();
+    final sent = <Object?>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_androidSettings, (call) async {
+      if (call.method == 'consumeHomeWidgetLaunch') sent.add(call.arguments);
+      return true;
+    });
+    addTearDown(
+        () => messenger.setMockMethodCallHandler(_androidSettings, null));
+    Future<void> consume(Map<String, String>? arguments) async {
+      await _androidSettings.invokeMethod<bool>(
+        'consumeHomeWidgetLaunch',
+        arguments,
+      );
+    }
+
+    var sequence = 0;
+    for (final token in ['first', 'second']) {
+      final launch = tracker.accept(
+        Uri.parse('planflow://voice-launcher?pf_launch=$token'),
+        isProbe: false,
+        now: DateTime.utc(2026, 12, 2),
+        resolveRoute: (_) => _voiceRoute,
+      );
+      expect(launch, isNotNull);
+      final submission =
+          (sequence: ++sequence, nativeToken: launch!.nativeToken);
+      final consumed = await consumeCurrentHomeWidgetLaunch(
+        submission: submission,
+        currentSequence: sequence,
+        consume: consume,
+      );
+      expect(consumed, isTrue);
+    }
+    expect(sent, [
+      {'launchToken': 'first'},
+      {'launchToken': 'second'},
+    ]);
+    final consumedStale = await consumeCurrentHomeWidgetLaunch(
+      submission: (sequence: 1, nativeToken: 'first'),
+      currentSequence: 2,
+      consume: consume,
+    );
+    expect(consumedStale, isFalse);
+    expect(sent.length, 2, reason: 'a stale submission cannot call native');
   });
 
   testWidgets('launcher resume cancels a retained widget route before replay',
