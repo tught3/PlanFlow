@@ -2224,6 +2224,9 @@ class _ConfirmScreenState extends State<ConfirmScreen>
               'guide_session_unavailable', '안내 로그인 상태를 확인해 주세요.');
           return;
         }
+        // A new tap takes a fresh revision after validating the same owner.
+        // The revision stays fixed for the rest of this save attempt.
+        _confirmGuideOwner = current;
         final route = ModalRoute.of(context);
         if (route != null && coordinator != null) {
           endGuideSaveProgress = beginGuideSaveProgress(coordinator, route);

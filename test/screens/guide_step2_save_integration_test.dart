@@ -85,6 +85,7 @@ void main() {
       final fixture = await _SaveFixture.mount(tester);
       await _verifyChangedSaveContext(tester, fixture,
           changeOwner: changeOwner);
+      if (!changeOwner) await _verifySaveAfterGuideResume(tester, fixture);
       await fixture.unmount(tester);
     }
 
@@ -297,6 +298,46 @@ Future<void> _verifyChangedSaveContext(
     coachmark: changeOwner,
   );
   await fixture.expectNoWrite();
+}
+
+Future<void> _verifySaveAfterGuideResume(
+    WidgetTester tester, _SaveFixture fixture) async {
+  final confirmState = tester.state(find.byType(ConfirmScreen));
+  final paused = fixture.guide.state.value;
+  expect(paused.run, GuideRun.paused);
+  final resumed = await fixture.guide.dispatch(ResumeRequested(
+    uid: paused.uid,
+    sessionId: paused.sessionId,
+    expectedRevision: paused.revision,
+  ));
+  expect(resumed.uid, paused.uid);
+  expect(resumed.sessionId, paused.sessionId);
+  expect(resumed.revision, greaterThan(paused.revision));
+  expect(resumed.run, GuideRun.active);
+  expect(resumed.step, GuideStep.correctAndSave);
+
+  fixture.repository.overlapReply = null;
+  fixture.departureAlarms.finishCreatePreparation.complete();
+  await _pumpUntil(
+      tester,
+      () => fixture.saveButton.hitTestable().evaluate().isNotEmpty,
+      'The original confirm screen should allow another save after resume');
+  expect(tester.state(find.byType(ConfirmScreen)), same(confirmState));
+  await tester.tap(fixture.saveButton);
+  await _pumpUntil(tester, () => find.text('테스트 홈').evaluate().isNotEmpty,
+      'Retry in the same session should save and return home');
+
+  expect(fixture.repository.createCalls, 1);
+  final event = fixture.repository.savedEvents.single;
+  final checkpoint = await fixture.readProgress();
+  expect(checkpoint.run, GuideRun.active);
+  expect(checkpoint.step, GuideStep.savedDetail);
+  expect(checkpoint.createdEventId, event.id);
+  expect(_notice, findsNothing);
+
+  await fixture.guide.terminate(GuideExit.completed);
+  await _pumpUntil(tester, () => fixture.calendarExports.isNotEmpty,
+      'The retry save follow-ups should finish before unmounting');
 }
 
 Future<void> _verifyPendingRetryAfterTermination(
