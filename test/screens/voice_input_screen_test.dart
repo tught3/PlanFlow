@@ -177,7 +177,11 @@ class _FakeSttService extends SttService {
 
 class _StopPendingSttService extends _FakeSttService {
   bool _stopPending = false;
-  final Completer<void> stopReleased = Completer<void>();
+  final _stopReleased = Completer<void>();
+
+  void releaseStop() {
+    if (!_stopReleased.isCompleted) _stopReleased.complete();
+  }
 
   @override
   Future<void> stopActiveListen() {
@@ -186,15 +190,9 @@ class _StopPendingSttService extends _FakeSttService {
     if (_listenCompleter != null && !_listenCompleter!.isCompleted) {
       _listenCompleter!.complete(SttListenResult.success(_latestText));
     }
-    return stopReleased.future.whenComplete(() {
+    return _stopReleased.future.whenComplete(() {
       _stopPending = false;
     });
-  }
-
-  @override
-  Future<void> cancelActiveListen() async {
-    _stopPending = false;
-    await super.cancelActiveListen();
   }
 
   @override
@@ -1928,27 +1926,41 @@ void main() {
       ],
     );
 
-    await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+    try {
+      await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+      final mic = find.byKey(const ValueKey('voice-primary-button'));
+      await tester.tap(mic);
+      await tester.pump();
+      fakeStt.emitPartial('내일 9시 병원');
+      await tester.pump();
 
-    await tester.tap(find.byKey(const ValueKey('voice-primary-button')));
-    await tester.pump();
-    fakeStt.emitPartial('내일 9시 병원');
-    await tester.pump();
+      await tester.tap(find.text('완료'));
+      await tester.pumpAndSettle();
+      expect(find.text('뒤로가기'), findsOneWidget);
+      expect(fakeStt.stopCalls, 1);
 
-    await tester.tap(find.text('완료'));
-    await tester.pumpAndSettle();
-    expect(find.text('뒤로가기'), findsOneWidget);
-    expect(fakeStt.stopCalls, 1);
+      await tester.tap(find.text('뒤로가기'));
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.text('뒤로가기'));
-    await tester.pumpAndSettle();
+      await tester.tap(mic);
+      await tester.pump();
+      await tester.tap(mic);
+      await tester.pump(const Duration(seconds: 2));
+      expect(fakeStt.listenCalls, 1);
 
-    await tester.tap(find.byKey(const ValueKey('voice-primary-button')));
-    await tester.pump();
+      fakeStt.releaseStop();
+      await tester.pump();
+      await tester.pump();
 
-    expect(fakeStt.cancelCalls, greaterThanOrEqualTo(1));
-    expect(fakeStt.listenCalls, 2);
-    expect(find.text('완료'), findsOneWidget);
+      expect(fakeStt.cancelCalls, greaterThanOrEqualTo(1));
+      expect(fakeStt.listenCalls, 2);
+      expect(find.text('완료'), findsOneWidget);
+    } finally {
+      fakeStt.releaseStop();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      router.dispose();
+    }
   });
 
   testWidgets('듣는 중 텍스트를 탭하면 자동 제출 대신 키보드 수정으로 전환한다', (tester) async {

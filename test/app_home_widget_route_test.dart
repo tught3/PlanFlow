@@ -1,9 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show MaterialApp, Scaffold, Text;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:planflow/app.dart';
 import 'package:planflow/core/constants.dart';
+import 'package:planflow/core/home_widget_launch_token.dart';
 import 'package:planflow/core/home_widget_route_coordinator.dart';
 import 'package:planflow/core/router.dart';
 import 'package:planflow/core/startup_route_gate.dart';
@@ -69,7 +72,134 @@ class _Harness {
   int maxNavigationCycles = 3;
 }
 
+class _RouterLaunchHarness {
+  _RouterLaunchHarness({this.delayFirstArrival = false});
+
+  final bool delayFirstArrival;
+  final requestedRoutes = <String>[];
+  final consumedRoutes = <String>[];
+  final router = GoRouter(
+    initialLocation: AppRoutes.home,
+    routes: [
+      for (final path in [AppRoutes.home, AppRoutes.voice, AppRoutes.calendar])
+        GoRoute(
+          path: path,
+          pageBuilder: (_, state) => NoTransitionPage<void>(
+            key: state.pageKey,
+            child: Scaffold(body: Text(state.uri.toString())),
+          ),
+        ),
+    ],
+  );
+
+  Uri get location => currentAppRouterLocation(router);
+
+  late final coordinator = HomeWidgetRouteCoordinator(
+    readinessResolver: () => HomeWidgetRouteReadiness.ready,
+    navigate: (route) {
+      requestedRoutes.add(route);
+      navigateHomeWidgetRouteOnStack(router, route, currentUri: location);
+    },
+    currentUri: () => delayFirstArrival && requestedRoutes.length < 2
+        ? Uri.parse(AppRoutes.home)
+        : location,
+    consume: (route) async => consumedRoutes.add(route),
+    arrivalCheckInterval: const Duration(milliseconds: 20),
+    arrivalMaxAttempts: 1,
+    retainedRetryDelay: const Duration(milliseconds: 30),
+  );
+
+  Future<void> mount(WidgetTester tester) async {
+    addTearDown(router.dispose);
+    addTearDown(coordinator.dispose);
+    await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+    await tester.pumpAndSettle();
+  }
+}
+
 void main() {
+  group('widget launch identity on the GoRouter stack', () {
+    testWidgets('a fresh token retaps the same voice destination',
+        (tester) async {
+      final h = _RouterLaunchHarness();
+      await h.mount(tester);
+      final launches = HomeWidgetLaunchTracker();
+      final now = DateTime.utc(2026, 11, 30, 9);
+
+      for (final token in ['process-1', 'process-2']) {
+        final launch = launches.accept(
+          Uri.parse('planflow://voice-launcher?pf_launch=$token'),
+          isProbe: false,
+          now: now,
+          resolveRoute: resolveHomeWidgetRoute,
+        );
+        expect(launch, isNotNull);
+        final target = '/voice?autoStart=1&wl=$token';
+        final outcome = h.coordinator.submitRoute(launch!.route);
+        await tester.pumpAndSettle();
+        expect(await outcome, HomeWidgetRouteOutcome.confirmed);
+        expect(h.location, Uri.parse(target));
+        expect(find.text(target), findsOneWidget);
+      }
+
+      expect(h.requestedRoutes, [
+        '/voice?autoStart=1&wl=process-1',
+        '/voice?autoStart=1&wl=process-2',
+      ]);
+    });
+
+    testWidgets('retrying one submission does not push a second page',
+        (tester) async {
+      final h = _RouterLaunchHarness(delayFirstArrival: true);
+      await h.mount(tester);
+      const route = '/voice?autoStart=1&wl=process-1';
+
+      final firstOutcome = h.coordinator.submitRoute(route);
+      await tester.pumpAndSettle();
+      expect(await firstOutcome, HomeWidgetRouteOutcome.givingUp);
+      expect(h.location, Uri.parse(route));
+
+      await tester.pump(const Duration(milliseconds: 30));
+      await tester.pumpAndSettle();
+      expect(h.requestedRoutes, [route, route],
+          reason: 'retry reached navigation');
+      expect(h.consumedRoutes, [route]);
+
+      h.router.pop();
+      await tester.pumpAndSettle();
+      expect(h.location.path, AppRoutes.home);
+      expect(h.router.canPop(), isFalse);
+    });
+
+    testWidgets('same-path launch replaces the top page with a new page key',
+        (tester) async {
+      final h = _RouterLaunchHarness();
+      await h.mount(tester);
+      const first = '/calendar?date=2026-11-10&wl=process-1';
+      const next = '/calendar?date=2026-11-10&wl=process-2';
+
+      final firstOutcome = h.coordinator.submitRoute(first);
+      await tester.pumpAndSettle();
+      expect(await firstOutcome, HomeWidgetRouteOutcome.confirmed);
+      final firstPageKey =
+          h.router.routerDelegate.currentConfiguration.matches.last.pageKey;
+
+      final nextOutcome = h.coordinator.submitRoute(next);
+      await tester.pumpAndSettle();
+      expect(await nextOutcome, HomeWidgetRouteOutcome.confirmed);
+      expect(h.location, Uri.parse(next));
+      expect(
+        h.router.routerDelegate.currentConfiguration.matches.last.pageKey,
+        isNot(firstPageKey),
+      );
+
+      h.router.pop();
+      await tester.pumpAndSettle();
+      expect(h.location.path, AppRoutes.home);
+      expect(h.router.canPop(), isFalse);
+    });
+  });
+
   test('app router overrides platform default deep link location', () {
     expect(appRouter.overridePlatformDefaultLocation, isTrue);
   });

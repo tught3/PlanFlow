@@ -609,6 +609,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   int _calendarInputRevision = 0;
   DateTime? _pendingFocusDate;
   DateTime? _pendingOpenDaySheetDate;
+  bool _usesTwoPaneLayout = false;
   final ValueNotifier<bool> _briefingRunning = ValueNotifier<bool>(false);
   final ValueNotifier<int> _briefingSheetRevision = ValueNotifier<int>(0);
   bool _briefingStarted = false;
@@ -1052,7 +1053,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
           _selectedDateGroupEventsCache,
         );
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && !_guideSuppressesInitialDaySheet(daySheetDate)) {
+          if (mounted &&
+              !_usesTwoPaneLayout &&
+              !_guideSuppressesInitialDaySheet(daySheetDate)) {
             _briefingSheetShown = true;
             _showDayEventsSheet(
               daySheetDate!,
@@ -1527,6 +1530,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         PlanFlowResponsive.twoPaneBreakpoint &&
                     MediaQuery.sizeOf(context).height >=
                         PlanFlowResponsive.minimumTwoPaneHeight;
+                // Route entry checks the same layout as a date tap after
+                // the frame, when the calendar's constraints are known.
+                _usesTwoPaneLayout = useTwoPane;
                 final calendarPane = GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onHorizontalDragEnd: _handleMonthSwipe,

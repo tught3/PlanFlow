@@ -62,6 +62,13 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     with WidgetsBindingObserver {
   static const String _voiceConversationClosedMessage =
       'AI 일정 대화를 종료했어요. 새로 말하려면 음성 입력을 다시 시작해 주세요.';
+  static const _explicitAutoStartDelay = Duration(milliseconds: 600);
+  static const _maxScreenCleanupWait = Duration(milliseconds: 1500);
+
+  // SttService shares its recognizer across route instances. Navigation can
+  // mount a replacement before it deactivates the outgoing route.
+  static _VoiceInputScreenState? _listenOwner;
+  static final _screenCleanups = <Future<void>>{};
 
   final TextEditingController _rawTextController = TextEditingController();
   final FocusNode _rawTextFocusNode = FocusNode();
@@ -87,7 +94,11 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
   bool _isRoutingToNextScreen = false;
   bool _keepGuideVoiceViewDuringSubmit = false;
   bool _isVoiceRouteOpen = false;
-  bool _didDeactivateCancel = false;
+  bool _didCancelForRouteExit = false;
+  Future<void>? _screenCancellation;
+  Future<void>? _screenStop;
+  _VoiceListenRequest? _screenListen;
+  Completer<void>? _voiceStartResumeWaiter;
   bool _isFinishingVoiceFlow = false;
   int _submitGeneration = 0;
   int _partialTranscriptToken = 0;
@@ -152,10 +163,21 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // 전화·화면잠금·앱전환 시 STT 즉시 취소
-    if (state == AppLifecycleState.paused && _isListening) {
-      unawaited(widget.sttService.cancelActiveListen());
+    if (state == AppLifecycleState.resumed) {
+      _releaseVoiceStartResumeWaiter();
     }
+    // 전화·화면잠금·앱전환 시 STT 즉시 취소
+    if (state == AppLifecycleState.paused &&
+        _isListening &&
+        identical(_listenOwner, this)) {
+      unawaited(_trackScreenCancellation());
+    }
+  }
+
+  void _releaseVoiceStartResumeWaiter() {
+    final waiter = _voiceStartResumeWaiter;
+    _voiceStartResumeWaiter = null;
+    waiter?.complete();
   }
 
   Future<void> _showFirstVoiceInputTip() async {
@@ -174,9 +196,8 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
   @override
   void deactivate() {
     // 페이지를 벗어나는 즉시(pop 직전) STT 무조건 종료 — dispose보다 빠른 시점
-    if (_isListening) {
-      _didDeactivateCancel = true;
-      unawaited(widget.sttService.cancelActiveListen());
+    if (_isListening && identical(_listenOwner, this)) {
+      _cancelForRouteExit();
     }
     super.deactivate();
   }
@@ -186,13 +207,18 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     WidgetsBinding.instance.removeObserver(this);
     _guideCoordinator?.state.removeListener(_handleGuideStateChanged);
     _isDisposing = true;
+    _releaseVoiceStartResumeWaiter();
     _partialTranscriptToken++;
     _listenSessionGeneration++;
     _draftPreparationDebounce?.cancel();
     _resetVoiceSessionState();
-    // deactivate에서 이미 cancel을 호출했으면 중복 호출하지 않는다
-    if (!_isExitingVoiceInput && !_didDeactivateCancel) {
-      unawaited(widget.sttService.cancelActiveListen());
+    if (!_isExitingVoiceInput &&
+        !_didCancelForRouteExit &&
+        (_listenOwner == null || identical(_listenOwner, this))) {
+      _cancelForRouteExit();
+    }
+    if (identical(_listenOwner, this)) {
+      _listenOwner = null;
     }
     _rawTextController.removeListener(_handleRawTextChanged);
     _rawTextController.dispose();
@@ -200,6 +226,99 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     _scrollController.dispose();
     super.dispose();
   }
+
+  void _cancelForRouteExit() {
+    _didCancelForRouteExit = true;
+    // A covered route can stay mounted while its query approval is pending.
+    // Its eventual result must no longer cancel STT or open another page.
+    _submitGeneration++;
+    _isSubmittingVoiceCommand = false;
+    _hasSubmittedVoiceCommand = false;
+    _isRoutingToNextScreen = false;
+    _lastSubmittedSignature = null;
+    _releaseVoiceStartResumeWaiter();
+    _listenSessionGeneration++;
+    _partialTranscriptToken++;
+    _isListening = false;
+    _isFinishingVoiceFlow = false;
+    if (identical(_listenOwner, this)) {
+      _listenOwner = null;
+    }
+    final listen = _screenListen;
+    final startedBeforeCancel = listen?.started.isCompleted ?? false;
+    final cancellation = _trackScreenCancellation();
+    if (listen == null) return;
+
+    // A cancellation can finish before the old request installs its native
+    // listener. Keep the handoff closed until the listen itself has returned.
+    final service = widget.sttService;
+    _trackScreenCleanup(() async {
+      try {
+        await cancellation;
+      } finally {
+        try {
+          if (!startedBeforeCancel && !listen.settled.isCompleted) {
+            await Future.any<void>([listen.started.future, listen.settled.future]);
+            if (!listen.settled.isCompleted) {
+              await service.cancelActiveListen();
+            }
+          }
+        } finally {
+          await listen.settled.future;
+        }
+      }
+    }, phase: 'listen_handoff');
+  }
+
+  Future<void> _trackScreenCancellation() =>
+      _screenCancellation ??= _trackScreenCleanup(
+        widget.sttService.cancelActiveListen,
+        phase: 'cancel',
+        onSettled: () => _screenCancellation = null,
+      );
+
+  Future<void> _trackScreenStop() => _screenStop ??= _trackScreenCleanup(
+        widget.sttService.stopActiveListen,
+        phase: 'stop',
+        onSettled: () => _screenStop = null,
+      );
+
+  Future<void> _trackScreenCleanup(
+    Future<void> Function() perform, {
+    required String phase,
+    VoidCallback? onSettled,
+  }) {
+    final cleanup = Future<void>.sync(perform);
+    // Both native stop and cancel can clear the shared recognizer after their
+    // await. Keep each operation tracked until its actual completion.
+    _screenCleanups.add(cleanup);
+    void clearCleanup() {
+      _screenCleanups.remove(cleanup);
+      onSettled?.call();
+    }
+
+    unawaited(cleanup.then<void>(
+      (_) => clearCleanup(),
+      onError: (Object _, StackTrace __) {
+        clearCleanup();
+        debugPrint('VoiceInput lifecycle=${phase}_failed');
+      },
+    ));
+    return cleanup;
+  }
+
+  void _beginAutoStartHandoff() {
+    final previous = _listenOwner;
+    if (previous != null &&
+        !identical(previous, this) &&
+        !previous._isExitingVoiceInput) {
+      previous.setState(previous._cancelForRouteExit);
+    }
+  }
+
+  void _showVoiceHandoffRetry() => setState(() {
+        _statusMessage = appL10n(context).voiceCancelled;
+      });
 
   void _handleRawTextChanged() {
     if (!_isApplyingTranscriptProgrammatically &&
@@ -434,25 +553,89 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     }
     _didResolveAutoStart = true;
 
+    final explicitAutoStart = widget.autoStartOverride == true;
     final shouldAutoStart = widget.autoStartOverride ??
         await _resolveAutoStartSetting(defaultValue: false);
     if (!mounted || !shouldAutoStart || _rawTextController.text.isNotEmpty) {
       return;
     }
 
-    if (widget.autoStartOverride == true) {
-      await Future<void>.delayed(const Duration(milliseconds: 600));
-    }
-    if (!mounted ||
-        !shouldAutoStart ||
-        _rawTextController.text.isNotEmpty ||
-        _isListening) {
-      return;
+    final startGeneration = _submitGeneration;
+    bool canStart() {
+      if (!mounted ||
+          _isDisposing ||
+          _isExitingVoiceInput ||
+          startGeneration != _submitGeneration ||
+          _rawTextController.text.isNotEmpty ||
+          _rawTextFocusNode.hasFocus ||
+          _isListening) {
+        return false;
+      }
+      return !explicitAutoStart || ModalRoute.of(context)?.isCurrent != false;
     }
 
+    if (explicitAutoStart) {
+      if (!canStart()) return;
+      _beginAutoStartHandoff();
+      final deadline = Timer(_maxScreenCleanupWait, () {
+        if (_screenCleanups.isNotEmpty && canStart()) {
+          debugPrint('VoiceInput lifecycle=stt_cleanup_timeout');
+          setState(() => _statusMessage = appL10n(context).voiceTourPreparing);
+        }
+      });
+      try {
+        await Future<void>.delayed(_explicitAutoStartDelay);
+        await _waitForVoiceHandoff(canStart);
+      } finally {
+        deadline.cancel();
+      }
+    }
+    if (!canStart()) return;
+
     await _startVoiceFlow(
-      autoRetryOnEarlyFailure: widget.autoStartOverride == true,
+      autoRetryOnEarlyFailure: explicitAutoStart,
     );
+  }
+
+  Future<void> _waitForVoiceHandoff(bool Function() canStart) async {
+    while (canStart()) {
+      if (_screenCleanups.isNotEmpty) {
+        await Future.wait(_screenCleanups.toList()).then<void>(
+          (_) {},
+          onError: (Object _, StackTrace __) {},
+        );
+        continue;
+      }
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (lifecycle == null || lifecycle == AppLifecycleState.resumed) return;
+      await (_voiceStartResumeWaiter ??= Completer<void>()).future;
+    }
+  }
+
+  Future<void> _startManualVoiceFlow({bool continueExisting = false}) async {
+    if (_screenCleanups.isNotEmpty) {
+      final generation = ++_submitGeneration;
+      final route = ModalRoute.of(context);
+      final transcript = _rawTextController.text;
+      _rawTextFocusNode.unfocus();
+      setState(() => _statusMessage = appL10n(context).voiceTourPreparing);
+
+      bool canStart() =>
+          mounted &&
+          !_isDisposing &&
+          !_isExitingVoiceInput &&
+          generation == _submitGeneration &&
+          route?.isCurrent != false &&
+          transcript == _rawTextController.text &&
+          !_rawTextFocusNode.hasFocus &&
+          !_isListening;
+
+      // Allow the accepted mic action's unfocus to settle before checking it.
+      await Future<void>.value();
+      await _waitForVoiceHandoff(canStart);
+      if (!canStart()) return;
+    }
+    await _startVoiceFlow(continueExisting: continueExisting);
   }
 
   Future<bool> _resolveAutoStartSetting({required bool defaultValue}) async {
@@ -480,19 +663,30 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     bool continueExisting = false,
     bool autoRetryOnEarlyFailure = false,
   }) async {
+    if (_screenCleanups.isNotEmpty) {
+      _showVoiceHandoffRetry();
+      return;
+    }
     if (_isListening) {
       // 이전 세션이 자동완료(말 멈춤)·화면 이동 등으로 _isListening을 정리하지
       // 못한 채 남아 있으면, 여기서 막혀 재입력이 안 먹는다(일정확인→뒤로→재입력).
       // 막지 말고 남아있는 STT 세션을 강제로 취소·리셋한 뒤 새로 시작한다.
       _listenSessionGeneration++;
       _isFinishingVoiceFlow = true;
-      await widget.sttService.cancelActiveListen();
+      await _trackScreenCancellation();
       if (!mounted || _isDisposing) {
         return;
       }
       setState(() => _isListening = false);
     }
 
+    if (_screenCleanups.isNotEmpty) {
+      _showVoiceHandoffRetry();
+      return;
+    }
+
+    _listenOwner = this;
+    _didCancelForRouteExit = false;
     final listenGeneration = ++_listenSessionGeneration;
     _submitGeneration++;
     _guideCaptureEvidence = null;
@@ -521,9 +715,13 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
       _analysisStatusMessage = null;
     });
 
+    final listen = _VoiceListenRequest();
+    _screenListen = listen;
     try {
-      final result = await widget.sttService.listen(
+      final result = await Future<SttListenResult>.sync(() =>
+          widget.sttService.listen(
         onPartialResult: (text) {
+          listen.markStarted();
           if (_isCurrentListenSession(listenGeneration) &&
               !_isFinishingVoiceFlow &&
               !_didEditTranscriptManually) {
@@ -546,12 +744,20 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
           });
         },
         onStatus: (status) {
-          if (status.status == SttNativeStatus.ready) {
+          if (status.status == SttNativeStatus.ready ||
+              status.status == SttNativeStatus.speechStart) {
+            listen.markStarted();
+          }
+          if (_isCurrentListenSession(listenGeneration) &&
+              status.status == SttNativeStatus.ready) {
             unawaited(_dispatchGuideCaptureStarted());
           }
         },
         mode: SttListenMode.dictation,
-      );
+      )).whenComplete(() {
+        listen.settled.complete();
+        if (identical(_screenListen, listen)) _screenListen = null;
+      });
       if (!mounted || _isDisposing) {
         return;
       }
@@ -665,7 +871,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     }
 
     if (_rawTextController.text.trim().isEmpty) {
-      await _startVoiceFlow();
+      await _startManualVoiceFlow();
       return;
     }
 
@@ -675,11 +881,11 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     }
     switch (choice) {
       case _ExistingVoiceTextChoice.append:
-        await _startVoiceFlow(continueExisting: true);
+        await _startManualVoiceFlow(continueExisting: true);
         return;
       case _ExistingVoiceTextChoice.restart:
         _resetTranscriptForFreshVoiceInput();
-        await _startVoiceFlow();
+        await _startManualVoiceFlow();
         return;
       case _ExistingVoiceTextChoice.cancel:
       case null:
@@ -692,7 +898,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     if (_isListening) {
       _isFinishingVoiceFlow = true;
       _partialTranscriptToken++;
-      await widget.sttService.stopActiveListen();
+      await _trackScreenStop();
     }
   }
 
@@ -727,9 +933,8 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     // 중복 호출이 발생하지 않는다.
     _listenSessionGeneration++;
     // STT 종료를 백그라운드에서 실행 — stop을 await하지 않으므로 화면 전환이 즉시 시작된다.
-    // deactivate()에서 cancelActiveListen()이 추가로 호출될 수 있으나
-    // SttService 내부에서 _userRequestedStop 플래그로 중복 처리를 막는다.
-    unawaited(widget.sttService.stopActiveListen());
+    // 위젯에서 즉시 재진입해도 실제 stop 종료 뒤에만 다음 듣기가 시작된다.
+    unawaited(_trackScreenStop());
     if (!mounted) {
       return;
     }
@@ -763,7 +968,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
       _listenSessionGeneration++;
       _isFinishingVoiceFlow = false;
       // 타이핑 시작 시 STT를 확정 종료한다. 상태와 종료 신호를 같이 맞춘다.
-      await widget.sttService.stopActiveListen();
+      await _trackScreenStop();
       if (!mounted) {
         return;
       }
@@ -784,7 +989,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     _partialTranscriptToken++;
     _listenSessionGeneration++;
     _isFinishingVoiceFlow = false;
-    await widget.sttService.cancelActiveListen();
+    await _trackScreenCancellation();
     if (!mounted) {
       return;
     }
@@ -832,7 +1037,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
       _statusMessage = null;
       _resetVoiceSessionState();
     });
-    await widget.sttService.cancelActiveListen();
+    await _trackScreenCancellation();
     if (!mounted) {
       return;
     }
@@ -1157,7 +1362,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     _partialTranscriptToken++;
     _listenSessionGeneration++;
     _isFinishingVoiceFlow = true;
-    await widget.sttService.cancelActiveListen();
+    await _trackScreenCancellation();
     if (!mounted || submitGeneration != _submitGeneration) {
       if (mounted) {
         setState(() => _isFinishingVoiceFlow = false);
@@ -1243,7 +1448,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
       return;
     }
     if (_shouldCancelResidualListenOnReturn(location)) {
-      await widget.sttService.cancelActiveListen();
+      await _trackScreenCancellation();
       if (!mounted) {
         return;
       }
@@ -2018,6 +2223,15 @@ class _NextScreenTransitionBarrier extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+class _VoiceListenRequest {
+  final started = Completer<void>();
+  final settled = Completer<void>();
+
+  void markStarted() {
+    if (!started.isCompleted) started.complete();
   }
 }
 

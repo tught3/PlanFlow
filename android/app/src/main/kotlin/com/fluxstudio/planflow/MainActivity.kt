@@ -27,14 +27,32 @@ import android.speech.SpeechRecognizer
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import com.fluxstudio.planflow.PlanFlowLaunchIntentClassifier.Decision
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugins.sharedpreferences.SharedPreferencesPlugin
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : FlutterActivity() {
+    private var pendingLauncherEntrySeq: Long? = null
+    private var freshColdLauncherEntry = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        intent?.let {
+            // Observe a fresh icon launch for Dart restore precedence. The
+            // original MAIN intent still follows the pass-through path.
+            freshColdLauncherEntry = PlanFlowLaunchIntentClassifier.isFreshColdLauncherEntry(
+                action = it.action,
+                categories = it.categories.orEmpty(),
+                hasData = it.data != null,
+                flags = it.flags,
+                isRestore = savedInstanceState != null,
+            )
+            prepareLaunchIntent(it, fromNewIntent = false, isRestore = savedInstanceState != null)
+        }
         super.onCreate(savedInstanceState)
         // Flutter SafeArea가 시스템 인셋을 직접 처리하도록 edge-to-edge를 사용한다.
         // WindowCompat API는 deprecated status/navigation bar API를 사용하지 않는다.
@@ -46,39 +64,94 @@ class MainActivity : FlutterActivity() {
         } else {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
-        logWidgetIntentDiagnostics(
-            source = "onCreate",
-            targetIntent = intent,
-            savedInstanceStateIsNull = savedInstanceState == null,
-        )
     }
 
     override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        logWidgetIntentDiagnostics(
-            source = "onNewIntent",
-            targetIntent = intent,
-            savedInstanceStateIsNull = null,
-        )
+        super.onNewIntent(prepareLaunchIntent(intent, fromNewIntent = true, isRestore = false))
     }
 
-    /**
-     * 홈위젯 콜드스타트 딥링크 유실 진단용 로깅 전용 함수.
-     * 기존 로직/동작에는 영향을 주지 않는다 (읽기 전용, 부작용 없음).
-     */
+    private fun prepareLaunchIntent(
+        incoming: Intent,
+        fromNewIntent: Boolean,
+        isRestore: Boolean,
+    ): Intent {
+        val route = incoming.data?.takeIf { it.isHierarchical }
+        val decision = PlanFlowLaunchIntentClassifier.classify(
+            action = incoming.action,
+            categories = incoming.categories.orEmpty(),
+            scheme = route?.scheme,
+            host = route?.host,
+            flags = incoming.flags,
+            isRestore = isRestore,
+            fromNewIntent = fromNewIntent,
+            alreadyTagged = route?.getQueryParameter(PlanFlowLaunchIntentClassifier.LAUNCH_TOKEN_PARAMETER) != null,
+        )
+        var token: String? = null
+        val delivered = when (decision) {
+            Decision.TAG_ROUTE -> {
+                val newToken = "$launchNonce-${launchSequence.incrementAndGet()}"
+                token = newToken
+                val tagged = checkNotNull(route).buildUpon()
+                    .appendQueryParameter(PlanFlowLaunchIntentClassifier.LAUNCH_TOKEN_PARAMETER, newToken)
+                    .build()
+                // A newer route tap supersedes a launcher entry Dart has not taken yet.
+                pendingLauncherEntrySeq = null
+                Intent(incoming).apply { setDataAndType(tagged, type) }.also(::setIntent)
+            }
+            Decision.LAUNCHER_ENTRY -> {
+                pendingLauncherEntrySeq = launchSequence.incrementAndGet()
+                incoming.also(::setIntent)
+            }
+            Decision.SANITIZE_STALE -> incoming.withoutPlanFlowRoute().also {
+                if (!fromNewIntent) setIntent(it)
+            }
+            Decision.PASS_THROUGH -> incoming
+        }
+        logWidgetIntentDiagnostics(
+            source = if (fromNewIntent) "onNewIntent" else "onCreate",
+            targetIntent = incoming,
+            savedInstanceStateIsNull = if (fromNewIntent) null else !isRestore,
+            decision = decision,
+            token = token,
+        )
+        return delivered
+    }
+
+    private fun Intent.withoutPlanFlowRoute(): Intent = Intent(this).apply {
+        action = Intent.ACTION_MAIN
+        data = null
+    }
+
     private fun logWidgetIntentDiagnostics(
         source: String,
-        targetIntent: Intent?,
+        targetIntent: Intent,
         savedInstanceStateIsNull: Boolean?,
+        decision: Decision,
+        token: String?,
     ) {
         try {
-            val action = targetIntent?.action
-            val data = targetIntent?.data
-            val flagsHex = Integer.toHexString(targetIntent?.flags ?: 0)
+            val action = when (val value = targetIntent.action) {
+                Intent.ACTION_MAIN, Intent.ACTION_VIEW, Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE,
+                PlanFlowLaunchIntentClassifier.WIDGET_LAUNCH_ACTION -> value
+                null -> "none"
+                else -> "other"
+            }
+            val data = when (targetIntent.data?.scheme?.lowercase(Locale.ROOT)) {
+                "planflow" -> when (val host = targetIntent.data?.host?.lowercase(Locale.ROOT)) {
+                    "voice", "voice-launcher", "calendar", "event", "group-invite", "group-calendar",
+                    "auth-callback" -> "planflow://$host"
+                    else -> "planflow:<redacted>"
+                }
+                "content" -> "content:<redacted>"
+                else -> if (targetIntent.data == null) "none" else "<redacted>"
+            }
+            val flagsHex = Integer.toHexString(targetIntent.flags)
             Log.d(
                 "PlanFlowWidgetIntent",
                 "source=$source action=$action data=$data flags=0x$flagsHex " +
-                    "savedInstanceStateIsNull=$savedInstanceStateIsNull isTaskRoot=$isTaskRoot",
+                    "savedInstanceStateIsNull=$savedInstanceStateIsNull isTaskRoot=$isTaskRoot " +
+                    "decision=$decision token=$token launcherSeq=$pendingLauncherEntrySeq " +
+                    "freshColdLauncherEntry=$freshColdLauncherEntry",
             )
         } catch (_: Exception) {
             // 진단 로깅 실패는 앱 동작에 영향을 주면 안 됨 (best-effort).
@@ -90,6 +163,8 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_LOCATION_PERMISSION = 4311
         private const val REQUEST_BACKGROUND_LOCATION_PERMISSION = 4313
         private const val REQUEST_CALENDAR_PERMISSION = 4312
+        private val launchNonce = UUID.randomUUID().toString()
+        private val launchSequence = AtomicLong()
     }
 
     private var planFlowStt: PlanFlowSttChannel? = null
@@ -130,17 +205,33 @@ class MainActivity : FlutterActivity() {
             channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "consumeHomeWidgetLaunch" -> {
-                        // widget intent 소비 — 처리 완료 후 중복 처리 방지용
+                        // A delayed confirmation must not clear a later tap or a launcher intent.
                         try {
-                            setIntent(Intent(intent).apply {
-                                action = Intent.ACTION_MAIN
-                                data = null
-                            })
+                            val activeIntent = intent
+                            val route = activeIntent?.data?.takeIf { it.isHierarchical }
+                            val expectedToken = (call.arguments as? Map<*, *>)?.get("launchToken") as? String
+                            if (activeIntent != null && route != null &&
+                                PlanFlowLaunchIntentClassifier.canConsumeRoute(
+                                    activeIntent.action,
+                                    route.scheme,
+                                    route.host,
+                                    route.getQueryParameter(PlanFlowLaunchIntentClassifier.LAUNCH_TOKEN_PARAMETER),
+                                    expectedToken,
+                                )
+                            ) {
+                                setIntent(activeIntent.withoutPlanFlowRoute())
+                            }
                             result.success(true)
                         } catch (e: Exception) {
                             result.success(false)
                         }
                     }
+                    "takeLauncherEntry" -> {
+                        val entry = pendingLauncherEntrySeq
+                        pendingLauncherEntrySeq = null
+                        result.success(entry)
+                    }
+                    "isFreshColdLauncherEntry" -> result.success(freshColdLauncherEntry)
                     "openNotificationSettings" -> {
                         result.success(openNotificationSettings())
                     }

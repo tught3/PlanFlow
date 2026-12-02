@@ -12,12 +12,16 @@ import 'package:home_widget/home_widget.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:planflow/l10n/app_localizations.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import 'onboarding/real_ui_guide/guide_contract.dart' show GuideRun;
 import 'onboarding/real_ui_guide/guide_host.dart';
 import 'services/guide_quota_adapter.dart';
 import 'core/constants.dart';
 import 'core/diag_logger.dart';
 import 'core/env.dart';
+import 'core/home_widget_launch_token.dart';
+import 'core/launcher_entry_policy.dart';
 import 'core/region_settings.dart';
 import 'core/router.dart';
 import 'core/safe_prefs.dart';
@@ -35,6 +39,8 @@ export 'core/home_widget_route_coordinator.dart'
         resolveHomeWidgetArrivalCheckResult,
         shouldConsumeHomeWidgetLaunch,
         queryParametersEqual;
+export 'core/home_widget_launch_token.dart'
+    show shouldIgnoreDuplicateHomeWidgetRoute;
 import 'data/repositories/settings_repository.dart';
 import 'features/groups/services/group_calendar_widget_service.dart';
 import 'providers/auth_provider.dart';
@@ -69,6 +75,24 @@ HomeWidgetRouteReadiness resolveAppHomeWidgetReadiness({
   return gate.requiredSetupCompleteFor(auth.userId)
       ? HomeWidgetRouteReadiness.ready
       : HomeWidgetRouteReadiness.notReady;
+}
+
+@visibleForTesting
+LauncherEntryAction resolveAppLauncherEntryAction({
+  required Uri currentUri,
+  required AuthProvider auth,
+  required StartupRouteGate gate,
+  required bool updateOverlayActive,
+}) {
+  final uid = auth.userId;
+  return resolveLauncherEntryAction(
+    currentUri: currentUri,
+    signedIn: auth.isSignedIn,
+    requiredSetupComplete: gate.requiredSetupCompleteFor(uid),
+    guideActive: GuideQuotaRuntime.current(() => uid ?? '')?.state.value.run ==
+        GuideRun.active,
+    updateOverlayActive: updateOverlayActive,
+  );
 }
 
 /// Visible top-of-stack location used for widget-route arrival checks.
@@ -255,7 +279,7 @@ class GuideQaAccountSwitch extends ChangeNotifier {
 
     final sessionChanged = Completer<void>();
     bool signedOut() =>
-        auth.userId == null && auth.sessionStatus == AuthSessionStatus.signedOut;
+          auth.userId == null && auth.sessionStatus == AuthSessionStatus.signedOut;
     bool sdkSignedOut() =>
         service.currentSession == null && service.currentUser == null;
     var superseded = false;
@@ -466,6 +490,8 @@ class PlanFlowApp extends StatefulWidget {
 class _PlanFlowAppState extends State<PlanFlowApp> {
   static const String _pendingUpdateRestoreRouteKey =
       'startup:update_restore_route';
+  static const String _pendingUpdateRestoreSavedAtKey =
+      'startup:update_restore_route_saved_at';
   static const int _homeWidgetArrivalMaxAttempts = 10;
   // 라우터/Supabase/세션이 모두 준비될 때까지 기다릴 최대 시간. 이 시간 안에
   // ready가 되지 않으면 pending은 소비되지 않고 RETAINED로 보존된다(타임아웃이
@@ -494,6 +520,7 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
   late final _guideQaRecoveryChanges =
       Listenable.merge([authProvider, _guideQaAccountSwitch]);
   bool _startupUpdateCheckRunning = false;
+  bool _startupUpdateRestoreTaken = false;
   int _startupUpdateCheckGeneration = 0;
   bool _startupSessionSyncRunning = false;
   int _startupSessionSyncGeneration = 0;
@@ -508,8 +535,13 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
       ActivityTrackingService();
   final InteractionIdleGate _interactionIdleGate = InteractionIdleGate.instance;
   late final AppLifecycleListener _lifecycleListener;
-  String? _lastHandledHomeWidgetRoute;
-  DateTime? _lastHandledHomeWidgetRouteAt;
+  final _homeWidgetLaunchTracker = HomeWidgetLaunchTracker();
+  int _homeWidgetSubmitSequence = 0;
+  int? _lastLauncherEntrySequence;
+  late final Future<bool> _initialLauncherEntryCheck;
+  late Future<bool> _latestLauncherEntryCheck;
+  late final Future<List<void>> _initialWidgetEntryChecks;
+  ({int sequence, String? nativeToken})? _activeHomeWidgetSubmission;
   bool? _homeWidgetShouldSeedHomeBase;
   // pending 위젯 라우트의 상태(pending target/generation/deferral/도착 확인/
   // givingUp 보존)를 coordinator가 온전히 소유한다. 앱은 readiness 판정,
@@ -522,8 +554,7 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
     wakeSignal: Listenable.merge(<Listenable>[authProvider, startupRouteGate]),
     navigate: _navigatePendingHomeWidgetRoute,
     currentUri: () => currentAppRouterLocation(appRouter),
-    consume: (route) =>
-        _consumeHomeWidgetLaunch(reason: 'arrival_confirmed route=$route'),
+    consume: (_) => _consumeHomeWidgetLaunch(),
     onDeferred: _onHomeWidgetRouteDeferred,
     onTerminal: _onHomeWidgetRouteTerminal,
     arrivalMaxAttempts: _homeWidgetArrivalMaxAttempts,
@@ -554,9 +585,15 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
         ));
       },
       onResume: () {
+        final previousLauncherEntry = _lastLauncherEntrySequence;
+        final launcherEntry = _latestLauncherEntryCheck = _takeLauncherEntry();
         unawaited(_deferStartupLifecycleWork('resume', () async {
+          final handledLauncherEntry = await launcherEntry;
           await _markForegroundAndCheckPendingBriefing();
-          await _resumeHomeWidgetCheck();
+          if (!handledLauncherEntry &&
+              previousLauncherEntry == _lastLauncherEntrySequence) {
+            await _resumeHomeWidgetCheck();
+          }
           await _activityTrackingService.recordActive();
         }));
         unawaited(_scheduleDeferredSessionSync(reason: 'foreground_idle'));
@@ -594,12 +631,17 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
     // 있으므로, 새 예약 없이 기존 예약만 한 번 정리한다.
     unawaited(_deferStartupLifecycleWork(
         'beta_survey_cleanup', _notificationService.cancelBetaSurveyReminder));
-    _routeInitialHomeWidgetLaunch();
+    _initialLauncherEntryCheck =
+        _latestLauncherEntryCheck = _takeLauncherEntry();
+    final initialHomeWidgetCheck = _routeInitialHomeWidgetLaunch();
     unawaited(_routeInitialNotificationLaunch());
-    _listenForPlanFlowDeepLinks();
-    _homeWidgetClickSubscription = HomeWidget.widgetClicked.listen(
-      _handleHomeWidgetUri,
-    );
+    _initialWidgetEntryChecks = Future.wait<void>([
+      initialHomeWidgetCheck,
+      _listenForPlanFlowDeepLinks(),
+    ]);
+    _homeWidgetClickSubscription = HomeWidget.widgetClicked.listen((uri) {
+      _handleHomeWidgetUri(uri, isProbe: false, source: 'widget_stream');
+    });
     unawaited(_scheduleDeferredUpdateCheck());
     unawaited(_deferStartupLifecycleWork(
         'alarm_permissions', _logStartupAlarmPermissions));
@@ -832,43 +874,45 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
       return;
     }
 
-    if (!authProvider.hasResolvedInitialSession ||
-        startupRouteGate.startupWorkDeferred) {
-      _retryDeferredUpdateCheck(generation, attempt: attempt);
-      return;
-    }
-
-    final currentRoute = _currentRouteLocation();
-    if (currentRoute == null ||
-        currentRoute == AppRoutes.root ||
-        _isOnboardingRoute(currentRoute)) {
+    if (!_canRunDeferredUpdateCheck) {
       _retryDeferredUpdateCheck(generation, attempt: attempt);
       return;
     }
 
     unawaited(() async {
-      final restoreRoute = await _loadPendingUpdateRestoreRoute();
-      if (!mounted || generation != _startupUpdateCheckGeneration) {
+      await _initialWidgetEntryChecks;
+      await _latestLauncherEntryCheck;
+      if (!mounted ||
+          generation != _startupUpdateCheckGeneration ||
+          _startupUpdateCheckRunning) {
         return;
       }
-
-      if (!authProvider.isSignedIn) {
-        if (restoreRoute != null) {
-          await _clearPendingUpdateRestoreRoute();
-        }
-      } else if (restoreRoute != null && restoreRoute != currentRoute) {
-        appRouter.go(restoreRoute);
-        _retryDeferredUpdateCheck(generation, attempt: attempt + 1);
+      if (!_canRunDeferredUpdateCheck) {
+        _retryDeferredUpdateCheck(generation, attempt: attempt);
         return;
       }
 
       _startupUpdateCheckRunning = true;
       try {
-        final persistRoute =
-            _isPersistableRoute(currentRoute) ? currentRoute : null;
-        if (persistRoute != null) {
-          await _savePendingUpdateRestoreRoute(persistRoute);
+        bool canRunCurrentCheck() =>
+            mounted &&
+            generation == _startupUpdateCheckGeneration &&
+            _canRunDeferredUpdateCheck;
+        final restored = await _restoreStartupUpdateRoute(
+          canRestore: () => canRunCurrentCheck() && authProvider.isSignedIn,
+        );
+        if (!mounted) return;
+        if (!canRunCurrentCheck()) {
+          _retryDeferredUpdateCheck(_startupUpdateCheckGeneration, attempt: 0);
+          return;
         }
+        if (restored) {
+          _retryDeferredUpdateCheck(generation, attempt: attempt + 1);
+          return;
+        }
+
+        final currentRoute = currentAppRouterLocation(appRouter).toString();
+        await _savePendingUpdateRestoreRoute(currentRoute);
         final started = await UpdateService.checkAndPrompt(
           onIosUpdateAvailable: _showIosUpdatePrompt,
         );
@@ -876,12 +920,23 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
           await _clearPendingUpdateRestoreRoute();
         }
       } catch (error, stackTrace) {
-        debugPrint('Deferred update check skipped: $error');
+        debugPrint('Deferred update check skipped: ${error.runtimeType}');
         debugPrintStack(stackTrace: stackTrace);
       } finally {
         _startupUpdateCheckRunning = false;
       }
     }());
+  }
+
+  bool get _canRunDeferredUpdateCheck {
+    if (!authProvider.hasResolvedInitialSession ||
+        startupRouteGate.startupWorkDeferred) {
+      return false;
+    }
+    final path = currentAppRouterLocation(appRouter).path;
+    return path.isNotEmpty &&
+        path != AppRoutes.root &&
+        !_isOnboardingRoute(path);
   }
 
   Future<void> _showIosUpdatePrompt(IosAppStoreUpdate update) async {
@@ -928,40 +983,60 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
     }
   }
 
-  bool _isPersistableRoute(String route) {
-    return route.isNotEmpty &&
-        route != AppRoutes.root &&
-        route != AppRoutes.login &&
-        route != AppRoutes.permissionOnboarding &&
-        route != AppRoutes.resetPassword;
-  }
-
   bool _isOnboardingRoute(String route) {
     return route == AppRoutes.login ||
         route == AppRoutes.permissionOnboarding ||
         route == AppRoutes.featureTour;
   }
 
-  Future<String?> _loadPendingUpdateRestoreRoute() async {
+  bool _hasExplicitUpdateRestoreEntry() =>
+      _lastLauncherEntrySequence != null ||
+      _homeWidgetSubmitSequence != 0;
+
+  Future<bool> _restoreStartupUpdateRoute({
+    required bool Function() canRestore,
+  }) async {
+    if (_startupUpdateRestoreTaken) return false;
+    // Later checks can save a route for the next process, not for this resume.
+    _startupUpdateRestoreTaken = true;
     final prefs = await tryGetPrefs();
-    if (prefs == null) return null;
-    final value = prefs.getString(_pendingUpdateRestoreRouteKey)?.trim();
-    if (value == null || value.isEmpty) {
-      return null;
-    }
-    return value;
+    if (!mounted || prefs == null) return false;
+    return restoreUpdateRouteForStartup(
+      preferences: prefs,
+      now: DateTime.now(),
+      hasExplicitLaunch: _hasExplicitUpdateRestoreEntry,
+      canRestore: canRestore,
+      router: appRouter,
+    );
   }
 
   Future<void> _savePendingUpdateRestoreRoute(String route) async {
     final prefs = await tryGetPrefs();
     if (prefs == null) return;
-    await prefs.setString(_pendingUpdateRestoreRouteKey, route);
+    final sanitized = sanitizeUpdateRestoreRoute(route);
+    if (sanitized == null) {
+      await _clearPendingUpdateRestoreRoute(prefs);
+      return;
+    }
+    // The route is committed last, so an interrupted write cannot create a
+    // new entry without an expiration timestamp.
+    if (!await prefs.setInt(
+      _pendingUpdateRestoreSavedAtKey,
+      DateTime.now().millisecondsSinceEpoch,
+    )) {
+      return;
+    }
+    if (!await prefs.setString(_pendingUpdateRestoreRouteKey, sanitized)) {
+      await _clearPendingUpdateRestoreRoute(prefs);
+    }
   }
 
-  Future<void> _clearPendingUpdateRestoreRoute() async {
-    final prefs = await tryGetPrefs();
+  Future<void> _clearPendingUpdateRestoreRoute([
+    SharedPreferences? preferences,
+  ]) async {
+    final prefs = preferences ?? await tryGetPrefs();
     if (prefs == null) return;
-    await prefs.remove(_pendingUpdateRestoreRouteKey);
+    await _removePendingUpdateRestoreRoute(prefs);
   }
 
   Future<void> _syncRegionSettings() async {
@@ -1380,20 +1455,30 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
   }
 
   Future<void> _routeInitialHomeWidgetLaunch() async {
+    final sequence = _homeWidgetSubmitSequence;
+    if (await _initialLauncherEntryCheck ||
+        !mounted ||
+        sequence != _homeWidgetSubmitSequence) {
+      return;
+    }
     try {
       final uri = await HomeWidget.initiallyLaunchedFromHomeWidget();
-      DiagLogger.log('WidgetRoute', 'initial probe uri=${uri ?? "null"}');
-      _handleHomeWidgetUri(uri);
-      if (uri == null) _retryInitialHomeWidgetLaunchProbe(attempt: 0);
+      if (!mounted || sequence != _homeWidgetSubmitSequence) return;
+      _handleHomeWidgetUri(uri, isProbe: true, source: 'initial_probe');
+      if (uri != null) return;
     } catch (error) {
       DiagLogger.log(
-          'WidgetRoute', 'initial widget launch probe failed: $error');
-      _retryInitialHomeWidgetLaunchProbe(attempt: 0);
+          'WidgetRoute', 'initial probe failed: ${error.runtimeType}');
     }
+    _retryInitialHomeWidgetLaunchProbe(attempt: 0, sequence: sequence);
   }
 
-  void _retryInitialHomeWidgetLaunchProbe({required int attempt}) {
+  void _retryInitialHomeWidgetLaunchProbe({
+    required int attempt,
+    required int sequence,
+  }) {
     if (!mounted ||
+        sequence != _homeWidgetSubmitSequence ||
         _homeWidgetRouteCoordinator.hasPendingRoute ||
         attempt >= 6) {
       return;
@@ -1402,18 +1487,16 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
     final delayMs = attempt == 0 ? 50 : 150 * attempt;
     unawaited(
       Future<void>.delayed(Duration(milliseconds: delayMs), () async {
-        if (!mounted || _homeWidgetRouteCoordinator.hasPendingRoute) {
+        if (!mounted ||
+            sequence != _homeWidgetSubmitSequence ||
+            _homeWidgetRouteCoordinator.hasPendingRoute) {
           return;
         }
         try {
           final uri = await HomeWidget.initiallyLaunchedFromHomeWidget();
-          DiagLogger.log(
-            'WidgetRoute',
-            'initiallyLaunchedFromHomeWidget attempt=${attempt + 1} '
-                'uri=${uri ?? "null"}',
-          );
+          if (!mounted || sequence != _homeWidgetSubmitSequence) return;
           if (uri != null) {
-            _handleHomeWidgetUri(uri);
+            _handleHomeWidgetUri(uri, isProbe: true, source: 'retry_probe');
             return;
           }
         } catch (error) {
@@ -1424,13 +1507,13 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
           // 반복에서도 동일한 보호가 필요해 여기서도 catch한다.
           DiagLogger.log(
             'WidgetRoute',
-            'retry probe attempt=${attempt + 1} failed: $error',
+            'retry probe attempt=${attempt + 1} failed: ${error.runtimeType}',
           );
         }
-        if (!mounted || _homeWidgetRouteCoordinator.hasPendingRoute) {
-          return;
-        }
-        _retryInitialHomeWidgetLaunchProbe(attempt: attempt + 1);
+        _retryInitialHomeWidgetLaunchProbe(
+          attempt: attempt + 1,
+          sequence: sequence,
+        );
       }),
     );
   }
@@ -1438,71 +1521,130 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
   static const _settingsMethodChannel =
       MethodChannel('planflow/android_settings');
 
+  Future<bool> _takeLauncherEntry() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return false;
+    }
+    final int? sequence;
+    try {
+      sequence = await _settingsMethodChannel.invokeMethod<int>(
+        'takeLauncherEntry',
+      );
+    } catch (error) {
+      DiagLogger.log('LauncherEntry', 'take failed: ${error.runtimeType}');
+      return false;
+    }
+    if (!mounted ||
+        sequence == null ||
+        sequence <= (_lastLauncherEntrySequence ?? 0)) {
+      return false;
+    }
+    _lastLauncherEntrySequence = sequence;
+    return applyLauncherEntry(
+      sequence: sequence,
+      resolveAction: () {
+        final action = resolveAppLauncherEntryAction(
+          currentUri: currentAppRouterLocation(appRouter),
+          auth: authProvider,
+          gate: startupRouteGate,
+          updateOverlayActive:
+              _showUpdateOverlay(UpdateService.instance.uiState.value),
+        );
+        DiagLogger.log(
+          'LauncherEntry',
+          'sequence=$sequence decision=${action.name}',
+        );
+        return action;
+      },
+      cancelWidgetRoute: _cancelWidgetRouteForLauncherEntry,
+      goHome: () => appRouter.go(AppRoutes.home),
+    );
+  }
+
+  void _cancelWidgetRouteForLauncherEntry() {
+    // Invalidate work already queued on another frame or waiting for a probe.
+    _homeWidgetSubmitSequence++;
+    _activeHomeWidgetSubmission = null;
+    _homeWidgetShouldSeedHomeBase = null;
+    _homeWidgetLaunchTracker.resetUntaggedDedupeWindow();
+    _homeWidgetRouteCoordinator.cancel();
+    startupRouteGate.completeWidgetLaunch();
+  }
+
+  bool _showUpdateOverlay(UpdateUiState state) =>
+      state == UpdateUiState.updating ||
+      state == UpdateUiState.openingPlayStore;
+
   /// 처리 완료 후 native intent action을 MAIN으로 재설정해 onResume 오탐 방지
-  Future<void> _consumeHomeWidgetLaunch({String reason = 'unknown'}) async {
+  Future<void> _consumeHomeWidgetLaunch() async {
+    // The coordinator invokes consume synchronously on confirmation, before
+    // any native await. Take the token of its submitted route, not a pending
+    // tap that is still queued, so native can check which Intent it owns.
+    final submission = _activeHomeWidgetSubmission;
+    if (submission == null ||
+        submission.sequence != _homeWidgetSubmitSequence) {
+      return;
+    }
+    final nativeLaunchValue = submission.nativeToken;
     DiagLogger.log(
       'WidgetRoute',
-      'consumeHomeWidgetLaunch invoked reason=$reason',
+      'consumeHomeWidgetLaunch arrival_confirmed tagged=${nativeLaunchValue != null}',
     );
     try {
-      await _settingsMethodChannel
-          .invokeMethod<void>('consumeHomeWidgetLaunch');
+      await _settingsMethodChannel.invokeMethod<bool>(
+        'consumeHomeWidgetLaunch',
+        nativeLaunchValue == null ? null : {'launchToken': nativeLaunchValue},
+      );
     } catch (e) {
-      debugPrint('App consumeHomeWidgetLaunch 무시: $e');
+      debugPrint('App consumeHomeWidgetLaunch 무시: ${e.runtimeType}');
     }
   }
 
   /// warm-start fallback: widgetClicked 스트림이 유실된 경우 onResume에서 재확인
   Future<void> _resumeHomeWidgetCheck() async {
-    // pending 라우트가 보존 중이면(deferral/givingUp retained 포함) 네이티브
-    // probe로 같은 URI를 다루지 말고 이벤트 기반 재평가만 트리거한다.
+    final sequence = _homeWidgetSubmitSequence;
+    try {
+      final uri = await HomeWidget.initiallyLaunchedFromHomeWidget();
+      if (!mounted || sequence != _homeWidgetSubmitSequence) return;
+      _handleHomeWidgetUri(uri, isProbe: true, source: 'resume_probe');
+    } catch (error) {
+      DiagLogger.log(
+          'WidgetRoute', 'resume probe failed: ${error.runtimeType}');
+    }
+    // A new native launch supersedes retained work. Without one, resume
+    // gives the coordinator another opportunity to deliver its pending route.
+    if (!mounted || sequence != _homeWidgetSubmitSequence) return;
     if (_homeWidgetRouteCoordinator.hasPendingRoute) {
       _homeWidgetRouteCoordinator.kickPendingRoute();
-      return;
-    }
-    final uri = await HomeWidget.initiallyLaunchedFromHomeWidget();
-    // async 대기 중 스트림이 처리했을 수 있으므로 재확인
-    if (_homeWidgetRouteCoordinator.hasPendingRoute) {
-      _homeWidgetRouteCoordinator.kickPendingRoute();
-      return;
-    }
-    if (uri != null) {
-      _handleHomeWidgetUri(uri);
     }
   }
 
-  void _listenForPlanFlowDeepLinks() {
+  Future<void> _listenForPlanFlowDeepLinks() {
     _planFlowLinkSubscription = _appLinks.uriLinkStream.listen(
       (uri) {
-        DiagLogger.log(
-          'WidgetRoute',
-          'appLinks.uriLinkStream event uri=$uri',
-        );
-        _handlePlanFlowDeepLink(uri);
+        _handleHomeWidgetUri(uri, isProbe: false, source: 'app_links_stream');
       },
-      onError: (Object error, stackTrace) {
-        debugPrint('PlanFlow deep link stream failed: $error');
-        debugPrintStack(stackTrace: stackTrace as StackTrace?);
+      onError: (Object error) {
+        debugPrint('PlanFlow deep link stream failed: ${error.runtimeType}');
       },
     );
-    unawaited(
-      _appLinks.getInitialLink().then((uri) {
+    final sequence = _homeWidgetSubmitSequence;
+    return _appLinks.getInitialLink().then<void>(
+      (uri) async {
+        if (await _initialLauncherEntryCheck ||
+            !mounted ||
+            sequence != _homeWidgetSubmitSequence) {
+          return;
+        }
+        _handleHomeWidgetUri(uri, isProbe: true, source: 'app_links_initial');
+      },
+      onError: (Object error) {
         DiagLogger.log(
           'WidgetRoute',
-          'appLinks.getInitialLink uri=${uri ?? "null"}',
+          'initial link failed: ${error.runtimeType}',
         );
-        _handlePlanFlowDeepLink(uri);
-      }),
+      },
     );
-  }
-
-  void _handlePlanFlowDeepLink(Uri? uri) {
-    if (uri == null ||
-        uri.scheme != 'planflow' ||
-        uri.host == 'auth-callback') {
-      return;
-    }
-    _handleHomeWidgetUri(uri);
   }
 
   /// 앱이 완전히 꺼진 상태에서 알림(브리핑 등)을 눌러 실행된 경우, 저장된
@@ -1510,66 +1652,71 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
   /// gate(startupRouteGate)·재시도 메커니즘을 재사용한다.
   Future<void> _routeInitialNotificationLaunch() async {
     // Pending widget routes discard this alert, so do not consume its token.
-    if (_homeWidgetRouteCoordinator.hasPendingRoute) return;
-
-    final route = await _notificationService.resolveColdStartLaunchRoute();
-    // The pending route may have changed while the notification was resolving.
-    if (route == null || _homeWidgetRouteCoordinator.hasPendingRoute) {
+    final sequence = _homeWidgetSubmitSequence;
+    if (await _initialLauncherEntryCheck ||
+        !mounted ||
+        sequence != _homeWidgetSubmitSequence ||
+        _homeWidgetRouteCoordinator.hasPendingRoute) {
       return;
     }
-    startupRouteGate.beginWidgetLaunch();
+    final route = await _notificationService.resolveColdStartLaunchRoute();
+    // The pending route may have changed while the notification was resolving.
+    if (!mounted ||
+        route == null ||
+        sequence != _homeWidgetSubmitSequence ||
+        _homeWidgetRouteCoordinator.hasPendingRoute) {
+      return;
+    }
     _scheduleHomeWidgetRoute(route);
   }
 
-  void _handleHomeWidgetUri(Uri? uri) {
-    final route = resolveHomeWidgetRoute(uri);
+  void _handleHomeWidgetUri(
+    Uri? uri, {
+    required bool isProbe,
+    required String source,
+  }) {
+    if (!mounted) return;
+    final launch = _homeWidgetLaunchTracker.accept(
+      uri,
+      isProbe: isProbe,
+      now: DateTime.now(),
+      resolveRoute: resolveHomeWidgetRoute,
+    );
+    if (launch == null) return;
     DiagLogger.log(
       'WidgetRoute',
-      'resolveHomeWidgetRoute uri=${uri ?? "null"} route=${route ?? "null"}',
+      'launch accepted source=$source tagged=${launch.nativeToken != null} '
+          'destination=${_homeWidgetLogDestination(launch.route)}',
     );
-    if (route != null) {
-      // Android cold start can deliver the same widget URI through both the
-      // HomeWidget probe and AppLinks.  A second push deactivates the first
-      // VoiceInputScreen and cancels its newly-started STT session.
-      final now = DateTime.now();
-      if (shouldIgnoreDuplicateHomeWidgetRoute(
-        route: route,
-        previousRoute: _lastHandledHomeWidgetRoute,
-        previousHandledAt: _lastHandledHomeWidgetRouteAt,
-        now: now,
-      )) {
-        DiagLogger.log(
-          'WidgetRoute',
-          'duplicate route ignored route=$route',
-        );
-        return;
-      }
-      _lastHandledHomeWidgetRoute = route;
-      _lastHandledHomeWidgetRouteAt = now;
-      // native intent 소비(_consumeHomeWidgetLaunch)는 도착이 확인된
-      // (confirmed) 시점에만 coordinator가 실행한다. givingUp이 되어도
-      // 소비하지 않는다: pending 목적지(선택된 date/voice autoStart query
-      // 포함)는 RETAINED로 보존되어, auth/gate 변화 또는 foreground
-      // resume 때 이벤트 기반으로 재시도된다. 타임아웃/도착 실패가 곧
-      // 성공/소비를 의미하지 않는다(구 P5R givingUp-소비 계약 교체).
-      // 프로세스가 재시작되면 unconsumed intent가 재생될 수 있지만, 그
-      // 재생이 곧 사용자가 의도한 목적지 복원이므로 의도된 동작이다.
-      startupRouteGate.beginWidgetLaunch();
-      _scheduleHomeWidgetRoute(route);
-    }
+    _scheduleHomeWidgetRoute(launch.route, nativeToken: launch.nativeToken);
   }
 
-  void _scheduleHomeWidgetRoute(String route) {
-    _homeWidgetShouldSeedHomeBase = null;
+  String _homeWidgetLogDestination(String route) =>
+      switch (Uri.tryParse(route)?.path) {
+        AppRoutes.home => AppRoutes.home,
+        AppRoutes.voice => AppRoutes.voice,
+        AppRoutes.calendar => AppRoutes.calendar,
+        _ => 'other',
+      };
+
+  void _scheduleHomeWidgetRoute(String route, {String? nativeToken}) {
+    final sequence = ++_homeWidgetSubmitSequence;
     // 첫 평가는 한 프레임 뒤에 실행해 기존 post-frame 적용 타이밍을 유지한다
     // (라우터/첫 프레임 안정화 이후 readiness 판정). 이후 deferral/givingUp
     // 보존/재시도는 전부 coordinator가 이벤트 기반으로 소유한다.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
+      if (!mounted || sequence != _homeWidgetSubmitSequence) {
         return;
       }
+      _activeHomeWidgetSubmission = (
+        sequence: sequence,
+        nativeToken: nativeToken,
+      );
+      _homeWidgetShouldSeedHomeBase = null;
       unawaited(_homeWidgetRouteCoordinator.submitRoute(route));
     });
+    startupRouteGate.beginWidgetLaunch();
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   /// coordinator가 pending 라우트 평가를 위해 호출하는 readiness 판정.
@@ -1591,19 +1738,22 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
     String route,
     HomeWidgetRouteReadiness readiness,
   ) {
+    final sequence = _activeHomeWidgetSubmission?.sequence;
+    if (sequence != _homeWidgetSubmitSequence) return;
     if (readiness == HomeWidgetRouteReadiness.notReady) {
       // Deliver the gate notification outside the coordinator's evaluation
       // (and any build); re-check the policy when it actually runs.
       scheduleMicrotask(() {
         if (mounted &&
+            sequence == _homeWidgetSubmitSequence &&
             shouldReleaseWidgetHoldAwaitingRequiredSetup(
               readiness: _resolveHomeWidgetReadiness(),
               auth: authProvider,
               gate: startupRouteGate,
               supabaseReady: AppEnv.isSupabaseReady,
             )) {
-          DiagLogger.log('WidgetRoute',
-              'hold released while awaiting required setup route=$route');
+          DiagLogger.log(
+              'WidgetRoute', 'hold released while awaiting required setup');
           startupRouteGate.completeWidgetLaunch();
         }
       });
@@ -1618,7 +1768,7 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
     }
     DiagLogger.log(
       'WidgetRoute',
-      'pending widget route deferred to login route=$route',
+      'pending widget route deferred to login',
     );
     appRouter.go(AppRoutes.login);
   }
@@ -1627,9 +1777,12 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
   /// 실제 네비게이션. 콜드스타트(스택 없음)에서는 홈을 먼저 깔고 그 위에
   /// 목표 화면을 push해 뒤로가기 시 앱 종료를 막는다(기존 seed-home-base
   /// 로직 유지). 위젯 라우트 홀드(startupRouteGate.beginWidgetLaunch)도
-  /// 여기서 건다. 같은 목적지에 이미 도착해 있으면 coordinator가 네비게이션
-  /// 없이 도착 확인만 진행하므로 중복 push가 구조적으로 불가능하다.
+  /// 여기서 건다. 같은 경로에 이미 도착해 있으면 현재 스택을 확인하고,
+  /// 새 위젯 토큰의 같은 경로이면 맨 위 페이지를 교체한다.
   void _navigatePendingHomeWidgetRoute(String route) {
+    if (_activeHomeWidgetSubmission?.sequence != _homeWidgetSubmitSequence) {
+      return;
+    }
     // Navigate first, then raise the hold. beginWidgetLaunch() refreshes the
     // router, which re-parses routeInformationProvider.value; right after a
     // pop (e.g. the required tour/permission route closing at HOME) that value
@@ -1646,6 +1799,7 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
   }
 
   void _navigatePendingHomeWidgetRouteUnheld(String route) {
+    final sequence = _homeWidgetSubmitSequence;
     if (_homeWidgetShouldSeedHomeBase == null) {
       _homeWidgetShouldSeedHomeBase = shouldSeedHomeBaseForHomeWidgetRoute(
         route: route,
@@ -1657,18 +1811,22 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
         seedHomeAndDeferHomeWidgetPush(
           route: route,
           currentCoordinator: () => _homeWidgetRouteCoordinator,
-          isMounted: () => mounted,
+          isMounted: () => mounted && sequence == _homeWidgetSubmitSequence,
           seedHome: () => appRouter.go(AppRoutes.home),
-          push: (target) => appRouter.push(target),
+          push: _navigateHomeWidgetRouteOnCurrentStack,
         );
         return;
       }
     }
-    if (Uri.parse(route).path == AppRoutes.home) {
-      appRouter.go(route);
-    } else {
-      appRouter.push(route);
-    }
+    _navigateHomeWidgetRouteOnCurrentStack(route);
+  }
+
+  void _navigateHomeWidgetRouteOnCurrentStack(String route) {
+    navigateHomeWidgetRouteOnStack(
+      appRouter,
+      route,
+      currentUri: currentAppRouterLocation(appRouter),
+    );
   }
 
   /// pending 라우트가 터미널 결과에 도달했을 때의 앱 소유 정책.
@@ -1684,13 +1842,17 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
     String route,
     HomeWidgetRouteOutcome outcome,
   ) {
+    final sequence = _activeHomeWidgetSubmission?.sequence;
+    if (sequence != _homeWidgetSubmitSequence) return;
     switch (outcome) {
       case HomeWidgetRouteOutcome.confirmed:
-        DiagLogger.log('WidgetRoute', 'arrival confirmed route=$route');
+        DiagLogger.log('WidgetRoute',
+            'arrival confirmed destination=${_homeWidgetLogDestination(route)}');
         final generation = _homeWidgetRouteCoordinator.generation;
         unawaited(
           Future<void>.delayed(const Duration(milliseconds: 700), () {
             if (!mounted ||
+                sequence != _homeWidgetSubmitSequence ||
                 generation != _homeWidgetRouteCoordinator.generation) {
               return;
             }
@@ -1701,7 +1863,7 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
       case HomeWidgetRouteOutcome.givingUp:
         DiagLogger.log(
           'WidgetRoute',
-          'arrival not confirmed route=$route '
+          'arrival not confirmed destination=${_homeWidgetLogDestination(route)} '
               'retained=true consume=false (givingUp keeps pending)',
         );
         // suppression bypass 방지: 보존 중에도 로그인/온보딩 강제는 정상
@@ -1739,9 +1901,7 @@ class _PlanFlowAppState extends State<PlanFlowApp> {
               ],
               routerConfig: appRouter,
               builder: (context, child) {
-                final showUpdateOverlay =
-                    updateState == UpdateUiState.updating ||
-                        updateState == UpdateUiState.openingPlayStore;
+                final showUpdateOverlay = _showUpdateOverlay(updateState);
                 return ListenableBuilder(
                   listenable: _canSwitchGuideQaAccount
                       ? _guideQaRecoveryChanges
@@ -1881,15 +2041,160 @@ class _UpdateProgressOverlay extends StatelessWidget {
 }
 
 @visibleForTesting
-bool shouldIgnoreDuplicateHomeWidgetRoute({
-  required String route,
-  required String? previousRoute,
-  required DateTime? previousHandledAt,
+String? sanitizeUpdateRestoreRoute(String? route) {
+  final uri = route == null ? null : Uri.tryParse(route.trim());
+  if (uri == null || uri.hasScheme || uri.hasAuthority) return null;
+
+  final path = uri.path.toLowerCase().replaceFirst(RegExp(r'/+$'), '');
+  const excludedPaths = {
+    AppRoutes.login,
+    AppRoutes.resetPassword,
+    AppRoutes.permissionOnboarding,
+    AppRoutes.featureTour,
+    AppRoutes.groupInviteLink,
+  };
+  if (!path.startsWith('/') ||
+      path.startsWith('//') ||
+      path.startsWith(AppRoutes.voice) ||
+      excludedPaths.contains(path)) {
+    return null;
+  }
+
+  const excludedParameters = {
+    'wl',
+    'pflaunch',
+    'autostart',
+    'token',
+    'tokenhash',
+    'accesstoken',
+    'refreshtoken',
+    'providertoken',
+    'providerrefreshtoken',
+    'idtoken',
+    'invitetoken',
+    'sessiontoken',
+    'code',
+    'authcode',
+    'authorizationcode',
+    'codeverifier',
+    'state',
+    'password',
+    'apikey',
+    'clientsecret',
+  };
+  final safeParameters = Map.of(uri.queryParametersAll)
+    ..removeWhere((key, _) => excludedParameters.contains(
+          key.toLowerCase().replaceAll(RegExp(r'[-_]'), ''),
+        ));
+  return safeParameters.isEmpty
+      ? uri.path
+      : uri
+          .removeFragment()
+          .replace(queryParameters: safeParameters)
+          .toString();
+}
+
+@visibleForTesting
+bool shouldApplyUpdateRestoreRoute({
+  required String? route,
+  required DateTime? savedAt,
   required DateTime now,
+  required bool hasExplicitLaunch,
 }) {
-  return route == previousRoute &&
-      previousHandledAt != null &&
-      now.difference(previousHandledAt) < const Duration(seconds: 2);
+  if (hasExplicitLaunch || sanitizeUpdateRestoreRoute(route) == null) {
+    return false;
+  }
+  if (savedAt == null) return true;
+
+  final age = now.difference(savedAt);
+  return !age.isNegative && age <= const Duration(minutes: 30);
+}
+
+@visibleForTesting
+Future<bool> restoreUpdateRouteForStartup({
+  required SharedPreferences preferences,
+  required DateTime now,
+  required bool Function() hasExplicitLaunch,
+  required bool Function() canRestore,
+  required GoRouter router,
+}) async {
+  var freshColdLauncherEntry = false;
+  if (!kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.android &&
+      !hasExplicitLaunch() &&
+      preferences.containsKey(_PlanFlowAppState._pendingUpdateRestoreRouteKey)) {
+    // Cold MAIN passes through Android unchanged. Its Home route still wins
+    // over a saved update route when the native launch was fresh.
+    try {
+      freshColdLauncherEntry = await _PlanFlowAppState._settingsMethodChannel
+              .invokeMethod<bool>('isFreshColdLauncherEntry') ==
+          true;
+    } catch (error) {
+      DiagLogger.log(
+        'LauncherEntry',
+        'cold observation failed: ${error.runtimeType}',
+      );
+    }
+  }
+
+  bool launchTakesPriority() => freshColdLauncherEntry || hasExplicitLaunch();
+  final route = await takePendingUpdateRestoreRoute(
+    preferences: preferences,
+    now: now,
+    hasExplicitLaunch: launchTakesPriority,
+  );
+  if (route == null ||
+      launchTakesPriority() ||
+      !canRestore() ||
+      route == currentAppRouterLocation(router).toString()) {
+    return false;
+  }
+  router.go(route);
+  return true;
+}
+
+@visibleForTesting
+Future<String?> takePendingUpdateRestoreRoute({
+  required SharedPreferences preferences,
+  required DateTime now,
+  required bool Function() hasExplicitLaunch,
+}) async {
+  final storedRoute =
+      preferences.get(_PlanFlowAppState._pendingUpdateRestoreRouteKey);
+  final storedAt =
+      preferences.get(_PlanFlowAppState._pendingUpdateRestoreSavedAtKey);
+  if (!await _removePendingUpdateRestoreRoute(preferences) ||
+      storedRoute is! String ||
+      (storedAt != null && storedAt is! int)) {
+    return null;
+  }
+
+  final DateTime? savedAt;
+  try {
+    savedAt = storedAt is int
+        ? DateTime.fromMillisecondsSinceEpoch(storedAt, isUtc: true)
+        : null;
+  } on ArgumentError {
+    return null;
+  }
+  return shouldApplyUpdateRestoreRoute(
+    route: storedRoute,
+    savedAt: savedAt,
+    now: now,
+    hasExplicitLaunch: hasExplicitLaunch(),
+  )
+      ? sanitizeUpdateRestoreRoute(storedRoute)
+      : null;
+}
+
+Future<bool> _removePendingUpdateRestoreRoute(SharedPreferences prefs) async {
+  final routeKey = _PlanFlowAppState._pendingUpdateRestoreRouteKey;
+  final savedAtKey = _PlanFlowAppState._pendingUpdateRestoreSavedAtKey;
+  // Remove the route first. If removal fails, keep its expiration timestamp.
+  if (prefs.containsKey(routeKey) && !await prefs.remove(routeKey)) {
+    return false;
+  }
+  return !prefs.containsKey(savedAtKey) || await prefs.remove(savedAtKey);
 }
 
 @visibleForTesting

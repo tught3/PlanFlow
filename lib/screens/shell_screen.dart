@@ -16,6 +16,7 @@ import 'onboarding/legacy_intro_screen.dart';
 import '../core/constants.dart';
 import '../core/diag_logger.dart';
 import '../core/env.dart';
+import '../core/launcher_entry_policy.dart';
 import '../core/responsive.dart';
 import '../data/models/user_settings_model.dart';
 import '../data/repositories/settings_repository.dart';
@@ -390,6 +391,7 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
     }
     WidgetsBinding.instance.addObserver(this);
     _authProvider.addListener(_handleAuthChanged);
+    HomeTabResetSignal.instance.addListener(_resetHomeTabOnLauncherEntry);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_runSignedInStartupTasks(reason: 'app_start'));
     });
@@ -407,6 +409,7 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
     if (waiter != null && !waiter.isCompleted) waiter.complete(false);
     _startupWorkGeneration += 1;
     _authProvider.removeListener(_handleAuthChanged);
+    HomeTabResetSignal.instance.removeListener(_resetHomeTabOnLauncherEntry);
     WidgetsBinding.instance.removeObserver(this);
     _homeScrollController.dispose();
     _pendingDepartureTimer?.cancel();
@@ -1026,6 +1029,8 @@ class _ShellScreenState extends State<ShellScreen> with WidgetsBindingObserver {
 
     _homeScrollController.jumpTo(0);
   }
+
+  void _resetHomeTabOnLauncherEntry() => _goToTab(0);
 
   void _goToTab(int index) {
     if (index == _currentIndex) {
