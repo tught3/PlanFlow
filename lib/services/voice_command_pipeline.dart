@@ -12,10 +12,12 @@ final _alarmOffPattern = RegExp(
 const _fieldChangeVerb = r'(?:변경|바꿔|바꾸|수정|고쳐|설정|등록|입력|추가|넣어)';
 const _locationFieldName = r'(?:장소|위치|주소)';
 final _locationField = RegExp(
-  r'(?:^|[\s,])' '$_locationFieldName'
+  r'(?:^|[\s,])'
+  '$_locationFieldName'
   r'\s*(?:를|을|는|은)?\s*(?!\s|(?:를|을|는|은)(?=\s|$|'
   '$_fieldChangeVerb)|'
-  '$_fieldChangeVerb' r'(?:해|줘|고|\s|$))'
+  '$_fieldChangeVerb'
+  r'(?:해|줘|고|\s|$))'
   r'(.+?)\s*'
   '$_fieldChangeVerb',
 );
@@ -196,10 +198,11 @@ class VoiceCommandPipeline {
             _titleField.hasMatch(normalized))) {
       return VoiceCommandPipelineIntent.edit;
     }
-    final explicitlyEditing = hasOrdinalTarget || RegExp(
-      r'(?:(?:이|그|해당|방금)\s*일정|(?:일정|약속|스케줄)\s*(?:을|를|은|는)|'
-      r'(?:제목|장소|시간|위치|주소|시각)\s*(?:을|를|은|는))',
-    ).hasMatch(normalized);
+    final explicitlyEditing = hasOrdinalTarget ||
+        RegExp(
+          r'(?:(?:이|그|해당|방금)\s*일정|(?:일정|약속|스케줄)\s*(?:을|를|은|는)|'
+          r'(?:제목|장소|시간|위치|주소|시각)\s*(?:을|를|은|는))',
+        ).hasMatch(normalized);
     final creationEnds = RegExp(
       r'(?:추가|등록|저장|기록|만들어)(?:\s*(?:해\s*)?(?:줘|주세요)|해)?\s*$',
     ).hasMatch(normalized);
@@ -209,9 +212,34 @@ class VoiceCommandPipeline {
         !isAmbiguousFieldAddition(normalized)) {
       return VoiceCommandPipelineIntent.add;
     }
-    if (RegExp(r'(수정|변경|바꿔|미뤄|밀어|앞당겨|옮겨|이동|고쳐|편집|연기|늦춰|당겨)')
-        .hasMatch(normalized)) {
+    final hasEditWord = RegExp(
+      r'(수정|변경|바꿔|바꾸|미뤄|밀어|앞당겨|옮겨|이동|고쳐|편집|연기|늦춰|당겨)',
+    ).hasMatch(normalized);
+    const editModifier =
+        r'(?:좀|조금|잠시|잠깐|꼭|다시|그냥|바로|제발|한\s*번)';
+    const editVerb =
+        r'(?:수정|변경|바꿔|미뤄|밀어|앞당겨|옮겨|이동|고쳐|편집|연기|늦춰|당겨)';
+    const editEnding = r'(?:해\s*줘|해줘|해주세요|해\s*주세요|줘|주세요)';
+    final hasClearEditCommand = RegExp(
+      '(?:$editVerb\\s*$editEnding|이동|옮겨|미뤄|밀어|앞당겨|늦춰|당겨)\\s*\$',
+    ).hasMatch(normalized);
+    final hasChangeDestination = RegExp(
+      '.+?\\s*(?:으로|로|에)(?:\\s*$editModifier)*\\s*$editVerb',
+    ).hasMatch(normalized);
+    if (hasEditWord &&
+        (explicitlyEditing ||
+            context == VoiceTextCleanupContext.edit ||
+            hasClearEditCommand ||
+            hasChangeDestination ||
+            _isClearLocationFieldAddition(normalized))) {
       return VoiceCommandPipelineIntent.edit;
+    }
+    if (hasEditWord) {
+      if (context == VoiceTextCleanupContext.add &&
+          RegExp(r'바꾸기\s*$').hasMatch(normalized)) {
+        return VoiceCommandPipelineIntent.add;
+      }
+      return VoiceCommandPipelineIntent.choose;
     }
     if (strongScheduleAdd && !_hasExplicitManagementDeleteCue(normalized)) {
       return VoiceCommandPipelineIntent.add;
@@ -362,9 +390,11 @@ class VoiceCommandPipeline {
       }
     }
     if (requestedChanges.contains('title')) {
-      final title = _titleField.firstMatch(split.changeText.isEmpty
-          ? split.targetText
-          : split.changeText)?.group(1)?.trim();
+      final title = _titleField
+          .firstMatch(
+              split.changeText.isEmpty ? split.targetText : split.changeText)
+          ?.group(1)
+          ?.trim();
       if (title != null && title.isNotEmpty) values['title'] = title;
     }
     if (requestedChanges.contains('is_critical_true')) {
@@ -380,10 +410,11 @@ class VoiceCommandPipeline {
   }
 
   bool _isCriticalTrueCommand(String text) {
-    return strongAlarmCommandPattern.hasMatch(text) || RegExp(
-      r'(중요하게\s*표시|중요한\s*일정|중요\s*일정|중요\s*표시|'
-      r'중요한\s*알림|중요\s*알림|중요한\s*알람|중요\s*알람|긴급|급한|critical)',
-    ).hasMatch(text);
+    return strongAlarmCommandPattern.hasMatch(text) ||
+        RegExp(
+          r'(중요하게\s*표시|중요한\s*일정|중요\s*일정|중요\s*표시|'
+          r'중요한\s*알림|중요\s*알림|중요한\s*알람|중요\s*알람|긴급|급한|critical)',
+        ).hasMatch(text);
   }
 
   List<String> searchTokens(String text) {

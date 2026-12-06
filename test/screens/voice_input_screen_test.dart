@@ -409,7 +409,8 @@ void main() {
       final parseGate = opensPendingConfirm ? Completer<void>() : null;
       final coordinator =
           _CapturePhaseCoordinator(parseGate: parseGate?.future);
-      final delayedCleanup = mode == 'cancel' ? _DelayedCancelSttService() : null;
+      final delayedCleanup =
+          mode == 'cancel' ? _DelayedCancelSttService() : null;
       final stt = delayedCleanup ?? _FakeSttService();
       final analysis = _FakeDraftAnalysisService(parsedSchedule: {
         'title': '내일 오전 10시 정장집 방문',
@@ -494,8 +495,8 @@ void main() {
         expect(coordinator.parses, 0);
         expect(abandonedDraft['parse_attempt_id'], isNull);
         expect(find.byType(VoiceInputScreen), findsOneWidget);
-        await tester.tap(find.byKey(
-            const ValueKey('voice-input-confirm-current-text-button')));
+        await tester.tap(find
+            .byKey(const ValueKey('voice-input-confirm-current-text-button')));
       }
       if (parseGate != null) {
         await tester.pump();
@@ -1575,6 +1576,74 @@ void main() {
     expect(find.text('일정 확인 화면'), findsNothing);
   });
 
+  testWidgets('일반 choose 의도도 기존 일정 수정 선택지를 제공한다', (tester) async {
+    Future<GoRouter> showChooseSheet() async {
+      final router = GoRouter(
+        initialLocation: AppRoutes.voice,
+        routes: [
+          GoRoute(
+            path: AppRoutes.voice,
+            builder: (context, state) =>
+                const VoiceInputScreen(autoStartOverride: false),
+          ),
+          GoRoute(
+            path: AppRoutes.confirm,
+            builder: (context, state) => const Text('일정 확인 화면'),
+          ),
+          GoRoute(
+            path: AppRoutes.voiceAction,
+            builder: (context, state) {
+              final extra = state.extra as Map<String, dynamic>;
+              return Text('음성 관리: ${extra['action']}');
+            },
+          ),
+        ],
+      );
+      await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+      await tester.enterText(find.byType(TextField), '비밀번호 변경');
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('voice-input-confirm-current-text-button')),
+      );
+      await tester.pumpAndSettle();
+      return router;
+    }
+
+    var router = await showChooseSheet();
+
+    expect(find.text('어떤 뜻인가요?'), findsOneWidget);
+    expect(find.text('기존 일정 수정'), findsOneWidget);
+    expect(find.text('새 일정으로 추가'), findsOneWidget);
+    expect(find.text('기존 일정에 내용 추가'), findsNothing);
+
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    expect(find.text('어떤 뜻인가요?'), findsNothing);
+    await tester.tap(
+      find.byKey(const ValueKey('voice-input-confirm-current-text-button')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('어떤 뜻인가요?'), findsOneWidget);
+
+    await tester.tap(find.text('기존 일정 수정'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('음성 관리: edit'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    router = await showChooseSheet();
+    await tester.tap(find.text('새 일정으로 추가'));
+    await tester.pumpAndSettle();
+    expect(find.text('일정 확인 화면'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    router = await showChooseSheet();
+    await tester.tap(find.text('직접 편집'));
+    await tester.pumpAndSettle();
+    expect(find.text('어떤 뜻인가요?'), findsNothing);
+    expect(find.text('비밀번호 변경'), findsOneWidget);
+    router.dispose();
+  });
+
   testWidgets('수동 제출과 STT 완료가 겹쳐도 한 번만 이동한다', (tester) async {
     final fakeStt = _FakeSttService();
     var confirmBuildCount = 0;
@@ -2550,7 +2619,7 @@ void main() {
     expect(find.text('일정 확인 화면'), findsNothing);
   });
 
-  testWidgets('조회 단독 표현은 조회 화면으로 직행하지 않고 관리 선택으로 이동한다', (tester) async {
+  testWidgets('조회 단독 표현은 조회 화면으로 직행하지 않고 선택지를 묻는다', (tester) async {
     final router = GoRouter(
       initialLocation: AppRoutes.voice,
       routes: [
@@ -2586,7 +2655,9 @@ void main() {
     await tester.tap(find.text('현재 내용으로 입력'));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('음성 관리: choose'), findsOneWidget);
+    expect(find.text('어떤 뜻인가요?'), findsOneWidget);
+    expect(find.text('기존 일정 수정'), findsOneWidget);
+    expect(find.text('새 일정으로 추가'), findsOneWidget);
     expect(find.text('일정 확인 화면'), findsNothing);
     expect(find.textContaining('음성 관리: query'), findsNothing);
   });
@@ -2860,7 +2931,8 @@ void main() {
       await tester.pumpAndSettle();
       final button =
           find.byKey(const ValueKey('voice-input-confirm-current-text-button'));
-      final target = find.byKey(realUiGuideAnchorRegistry.keyFor('voice.start')!);
+      final target =
+          find.byKey(realUiGuideAnchorRegistry.keyFor('voice.start')!);
       expect(tester.getRect(target),
           tester.getRect(find.byKey(const ValueKey('voice-primary-button'))));
       expect(tester.getRect(target).overlaps(tester.getRect(button)), isFalse);

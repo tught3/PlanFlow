@@ -1216,14 +1216,19 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
     if (!mounted || submitGeneration != _submitGeneration) {
       return;
     }
-    if (commandAction == _VoiceCommandAction.choose &&
-        _voiceCommandRouter.isAmbiguousFieldAddition(rawText)) {
-      final choice = await _showAmbiguousFieldAdditionSheet(rawText);
+    if (commandAction == _VoiceCommandAction.choose) {
+      final isAmbiguousFieldAddition =
+          _voiceCommandRouter.isAmbiguousFieldAddition(rawText);
+      final choice = await _showAmbiguousFieldAdditionSheet(
+        rawText,
+        isAmbiguousFieldAddition: isAmbiguousFieldAddition,
+      );
       if (!mounted || submitGeneration != _submitGeneration) {
         return;
       }
       switch (choice) {
         case _AmbiguousFieldAdditionChoice.updateExisting:
+          _resetVoiceCommandSubmitGuard(clearSignature: true);
           await _openVoiceActionFromText(
             normalizedText,
             rawText,
@@ -1233,6 +1238,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
           );
           return;
         case _AmbiguousFieldAdditionChoice.createNew:
+          _resetVoiceCommandSubmitGuard(clearSignature: true);
           await _openAddConfirmFromText(
             rawText,
             preparedDraft,
@@ -1242,7 +1248,7 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
           return;
         case _AmbiguousFieldAdditionChoice.editText:
         case null:
-          _resetVoiceCommandSubmitGuard(clearSignature: choice != null);
+          _resetVoiceCommandSubmitGuard(clearSignature: true);
           if (choice == _AmbiguousFieldAdditionChoice.editText) {
             _focusManualInput();
           }
@@ -1709,8 +1715,9 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
   }
 
   Future<_AmbiguousFieldAdditionChoice?> _showAmbiguousFieldAdditionSheet(
-    String rawText,
-  ) {
+    String rawText, {
+    bool isAmbiguousFieldAddition = true,
+  }) {
     return showModalBottomSheet<_AmbiguousFieldAdditionChoice>(
       context: context,
       showDragHandle: true,
@@ -1742,7 +1749,9 @@ class _VoiceInputScreenState extends State<VoiceInputScreen>
                   alignment: WrapAlignment.start,
                   buttons: [
                     PlanFlowActionButton(
-                      label: '기존 일정에 내용 추가',
+                      label: isAmbiguousFieldAddition
+                          ? '기존 일정에 내용 추가'
+                          : '기존 일정 수정',
                       onPressed: () => Navigator.of(context).pop(
                         _AmbiguousFieldAdditionChoice.updateExisting,
                       ),

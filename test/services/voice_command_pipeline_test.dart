@@ -29,7 +29,8 @@ void main() {
     expect(result.requestedFieldValues['location'], '강릉 건도리횟집');
   });
 
-  test('uses an ordinal target for a title setting without changing creation', () {
+  test('uses an ordinal target for a title setting without changing creation',
+      () {
     final edit = pipeline.analyze('두 번째 일정 제목을 팀 회의로 설정해줘');
     expect(edit.intent, VoiceCommandPipelineIntent.edit);
     expect(edit.requestedFieldValues['title'], '팀 회의');
@@ -48,7 +49,6 @@ void main() {
     expect(pipeline.analyze('첫 번째 일정 강한 알람 꺼줘').requestedChanges,
         contains('is_critical_false'));
   });
-
 
   group('수정 명령 우선 분류', () {
     const pipeline = VoiceCommandPipeline();
@@ -248,6 +248,50 @@ void main() {
       expect(add.targetText, contains('강남역'));
       expect(query.intent, VoiceCommandPipelineIntent.query);
       expect(query.targetText, contains('오늘'));
+    });
+
+    test('제목에 변경이 들어간 애매한 발화는 선택으로 남긴다', () {
+      expect(pipeline.analyze('내일 추가원 변경하기').intent,
+          VoiceCommandPipelineIntent.choose);
+      expect(pipeline.analyze('비밀번호 변경').intent,
+          VoiceCommandPipelineIntent.choose);
+    });
+
+    test('목표 시간으로 변경하는 명령은 수정으로 분류한다', () {
+      expect(pipeline.analyze('내일 3시로 변경해줘').intent,
+          VoiceCommandPipelineIntent.edit);
+    });
+
+    test('변경 표현 뒤 명시적 추가가 있으면 새 일정으로 분류한다', () {
+      expect(pipeline.analyze('내일 추가원 변경하기 추가해줘').intent,
+          VoiceCommandPipelineIntent.add);
+    });
+
+    test('명사형 변경 표현은 선택으로 남기고 바꾸기 제목은 새 일정으로 둔다', () {
+      expect(pipeline.analyze('내일 추가원 변경하기').intent,
+          VoiceCommandPipelineIntent.choose);
+      expect(pipeline.analyze('비밀번호 변경').intent,
+          VoiceCommandPipelineIntent.choose);
+      expect(pipeline.analyze('기저귀 바꾸기').intent,
+          VoiceCommandPipelineIntent.add);
+    });
+
+    test('수정 명령 어미와 부사 삽입을 수정으로 분류한다', () {
+      expect(pipeline.analyze('회의 시간 바꿔줘').intent,
+          VoiceCommandPipelineIntent.edit);
+      expect(pipeline.analyze('정오로 잠시 옮겨줘').intent,
+          VoiceCommandPipelineIntent.edit);
+      expect(pipeline.analyze('수정해 주세요').intent,
+          VoiceCommandPipelineIntent.edit);
+      expect(pipeline.analyze('바꿔 주세요').intent,
+          VoiceCommandPipelineIntent.edit);
+    });
+
+    test('편집 컨텍스트는 모호한 수정 단어보다 우선한다', () {
+      expect(
+        pipeline.resolveIntent('변경하기', context: VoiceTextCleanupContext.edit),
+        VoiceCommandPipelineIntent.edit,
+      );
     });
 
     test('query cues like 몇시야 and 있어? resolve to query intent', () {
