@@ -25,7 +25,6 @@ const BEARER_PREFIX = "bearer ";
 const encoder = new TextEncoder();
 const MODEL_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const DEFAULT_MODEL = "gpt-6-luna";
-const FALLBACK_MODEL = "gpt-5.6-luna";
 const REASONING_EFFORT = new Set([
   "none",
   "minimal",
@@ -329,9 +328,9 @@ export function createHandler(dependencies: ProxyDependencies) {
   const origins = allowedOrigins(env);
   const models = new Set(
     (env("OPENAI_PROXY_ALLOWED_MODELS") ??
-      DEFAULT_MODEL + "," + FALLBACK_MODEL + ",gpt-4o-mini").split(",").map((
-        value,
-      ) => value.trim()).filter((value) => MODEL_IDENTIFIER.test(value)),
+      DEFAULT_MODEL).split(",").map((value) => value.trim()).filter((value) =>
+      MODEL_IDENTIFIER.test(value)
+    ),
   );
   const enforceModels =
     env("OPENAI_PROXY_MODEL_ENFORCE")?.trim().toLowerCase() === "true";
@@ -483,25 +482,7 @@ export function createHandler(dependencies: ProxyDependencies) {
           body: JSON.stringify(requestPayload),
           signal,
         });
-      let response = await sendCompletion(payload);
-      if (
-        payload.model === DEFAULT_MODEL && models.has(FALLBACK_MODEL) &&
-        (response.status === 400 || response.status === 404)
-      ) {
-        // One retry for an explicit upstream model rejection, using the same
-        // authorization, timeout budget and quota reservation as the first call.
-        const rejected = await response.json().catch(() => null);
-        if (
-          rejected?.error?.code === "model_not_found" ||
-          rejected?.error?.code === "unsupported_model"
-        ) {
-          response = await sendCompletion({
-            ...payload,
-            model: FALLBACK_MODEL,
-            reasoning_effort: "none",
-          });
-        }
-      }
+      const response = await sendCompletion(payload);
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
         return error("upstream_error", response.status);

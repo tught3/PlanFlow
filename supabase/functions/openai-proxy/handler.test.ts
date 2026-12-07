@@ -279,24 +279,40 @@ Deno.test("model enforcement defaults to log-only and never guesses another mode
 });
 
 Deno.test("enforced model allowlist rejects out-of-list models", async () => {
-  const h = harness({ env: { OPENAI_PROXY_MODEL_ENFORCE: "true" } });
-  const response = await h.request({ ...basePayload(), model: "future-model" });
-  equal(response.status, 400);
-  equal((await json(response)).error, "model_not_allowed");
-  equal(h.calls.length, 0);
+  const env = { OPENAI_PROXY_MODEL_ENFORCE: "true" };
+  const accepted = harness({ env });
+  equal(
+    (await accepted.request({ ...basePayload(), model: "gpt-6-luna" })).status,
+    200,
+  );
+  equal(accepted.calls.length, 1);
+
+  for (const model of ["gpt-5.6-luna", "gpt-4o-mini", "future-model"]) {
+    const h = harness({ env });
+    const response = await h.request({ ...basePayload(), model });
+    equal(response.status, 400);
+    equal((await json(response)).error, "model_not_allowed");
+    equal(h.calls.length, 0);
+  }
 });
 
 Deno.test("configured model allowlist is honored in enforcement mode", async () => {
   const h = harness({
     env: {
       OPENAI_PROXY_MODEL_ENFORCE: "true",
-      OPENAI_PROXY_ALLOWED_MODELS: "gpt-4o-mini, local/model-v2",
+      OPENAI_PROXY_ALLOWED_MODELS:
+        "gpt-5.6-luna, gpt-4o-mini, local/model-v2",
     },
   });
   equal(
     (await h.request({ ...basePayload(), model: "local/model-v2" })).status,
     200,
   );
+  equal(
+    (await h.request({ ...basePayload(), model: "gpt-5.6-luna" })).status,
+    200,
+  );
+  equal(h.calls.length, 2);
 });
 
 for (
@@ -787,6 +803,7 @@ const fakeAnonKey = "test-public-anon-value";
 // banned-ok: Runtime-generated synthetic token used only by this test file.
 const fakeAnonToken = crypto.randomUUID();
 const anonHeaders = { authorization: `Bearer ${fakeAnonKey}` };
+const anonPayload = () => ({ ...basePayload(), model: "gpt-6-luna" });
 const invalidToken = () =>
   Promise.resolve({ ok: false, status: 401, error: "invalid_token" } as const);
 
@@ -825,7 +842,7 @@ Deno.test("S2 anon bridge requires the exact opt-in switch", async () => {
 Deno.test("S2 anon bridge admits the exact key and applies existing payload limits", async () => {
   const h = bridgeHarness({ env: { OPENAI_PROXY_MAX_TOKENS: "80" } });
   const response = await h.request({
-    model: "gpt-4o-mini",
+    ...anonPayload(),
     messages: [{ role: "user", content: "text", extra: "drop" }],
     max_tokens: 200,
     max_completion_tokens: 300,
@@ -837,11 +854,10 @@ Deno.test("S2 anon bridge admits the exact key and applies existing payload limi
   equal(h.authCalls(), 1);
   equal(h.calls.length, 1);
   equal(h.calls[0].payload, {
-    model: "gpt-4o-mini",
+    model: "gpt-6-luna",
     messages: [{ role: "user", content: "text" }],
     n: 1,
     stream: false,
-    max_tokens: 80,
     max_completion_tokens: 80,
   });
 });
@@ -872,7 +888,7 @@ Deno.test("S2 anon bridge rejects missing, arbitrary, and same-length incorrect 
 
 Deno.test("S2.1 anon bridge admits the configured override token", async () => {
   const h = bridgeHarness({ env: { OPENAI_PROXY_ANON_TOKEN: fakeAnonToken } });
-  const response = await h.request(basePayload(), {
+  const response = await h.request(anonPayload(), {
     authorization: `Bearer ${fakeAnonToken}`,
   });
   equal(response.status, 200);
@@ -881,7 +897,7 @@ Deno.test("S2.1 anon bridge admits the configured override token", async () => {
 
 Deno.test("S2.1 anon bridge rejects the Supabase key while the override is set", async () => {
   const h = bridgeHarness({ env: { OPENAI_PROXY_ANON_TOKEN: fakeAnonToken } });
-  const response = await h.request(basePayload(), anonHeaders);
+  const response = await h.request(anonPayload(), anonHeaders);
   equal(response.status, 401);
   equal((await json(response)).error, "invalid_token");
   equal(h.calls.length, 0);
@@ -897,7 +913,7 @@ Deno.test("S2.1 an empty override rejects the Supabase key", async () => {
 
 Deno.test("S2.1 an unset override preserves the Supabase key fallback", async () => {
   const h = bridgeHarness({ env: { OPENAI_PROXY_ANON_TOKEN: undefined } });
-  const response = await h.request(basePayload(), anonHeaders);
+  const response = await h.request(anonPayload(), anonHeaders);
   equal(response.status, 200);
   equal(h.calls.length, 1);
 });
@@ -993,7 +1009,7 @@ Deno.test("S2 rejected anon model values do not appear in logs", async () => {
 Deno.test("S2 anon IP minute quota prefers CF and otherwise uses the first forwarded IP", async () => {
   const h = bridgeHarness({ env: { OPENAI_PROXY_ANON_PER_MINUTE: "1" } });
   const request = (headers: Record<string, string>) =>
-    h.request(basePayload(), { ...anonHeaders, ...headers });
+    h.request(anonPayload(), { ...anonHeaders, ...headers });
   equal(
     (await request({
       "cf-connecting-ip": "192.0.2.1",
@@ -1023,21 +1039,21 @@ Deno.test("S2 anon IP minute quota prefers CF and otherwise uses the first forwa
 
 Deno.test("S2 anon requests with no IP share the unknown bucket", async () => {
   const h = bridgeHarness({ env: { OPENAI_PROXY_ANON_PER_MINUTE: "1" } });
-  equal((await h.request(basePayload(), anonHeaders)).status, 200);
-  await rateLimited(await h.request(basePayload(), anonHeaders), 60);
-  await rateLimited(await h.request(basePayload(), forwarded("unknown")), 60);
+  equal((await h.request(anonPayload(), anonHeaders)).status, 200);
+  await rateLimited(await h.request(anonPayload(), anonHeaders), 60);
+  await rateLimited(await h.request(anonPayload(), forwarded("unknown")), 60);
   equal(h.calls.length, 1);
 });
 
 Deno.test("S2 anon IP day quota outlasts the minute window", async () => {
   const h = bridgeHarness({ env: { OPENAI_PROXY_ANON_PER_DAY: "1" } });
   const ip = forwarded("192.0.2.1");
-  equal((await h.request(basePayload(), ip)).status, 200);
+  equal((await h.request(anonPayload(), ip)).status, 200);
   h.advance(60_000);
-  await rateLimited(await h.request(basePayload(), ip), 86_340);
-  equal((await h.request(basePayload(), forwarded("192.0.2.2"))).status, 200);
+  await rateLimited(await h.request(anonPayload(), ip), 86_340);
+  equal((await h.request(anonPayload(), forwarded("192.0.2.2"))).status, 200);
   h.advance(86_340_000);
-  equal((await h.request(basePayload(), ip)).status, 200);
+  equal((await h.request(anonPayload(), ip)).status, 200);
   equal(h.calls.length, 3);
 });
 
@@ -1046,13 +1062,13 @@ Deno.test("S2 anon global minute quota caps concurrent callers rotating IPs", as
     env: { OPENAI_PROXY_ANON_GLOBAL_PER_MINUTE: "2" },
   });
   const responses = await Promise.all(
-    [1, 2, 3].map((i) => h.request(basePayload(), forwarded(`192.0.2.${i}`))),
+    [1, 2, 3].map((i) => h.request(anonPayload(), forwarded(`192.0.2.${i}`))),
   );
   equal(responses.map(({ status }) => status).sort(), [200, 200, 429]);
   await rateLimited(responses.find(({ status }) => status === 429)!, 60);
   equal(h.calls.length, 2);
   h.advance(60_000);
-  equal((await h.request(basePayload(), forwarded("192.0.2.4"))).status, 200);
+  equal((await h.request(anonPayload(), forwarded("192.0.2.4"))).status, 200);
 });
 
 Deno.test("S2 anon global day quota cannot be bypassed by rotating IPs", async () => {
@@ -1061,18 +1077,18 @@ Deno.test("S2 anon global day quota cannot be bypassed by rotating IPs", async (
   });
   for (const i of [1, 2]) {
     equal(
-      (await h.request(basePayload(), forwarded(`192.0.2.${i}`))).status,
+      (await h.request(anonPayload(), forwarded(`192.0.2.${i}`))).status,
       200,
     );
     h.advance(60_000);
   }
   await rateLimited(
-    await h.request(basePayload(), forwarded("192.0.2.3")),
+    await h.request(anonPayload(), forwarded("192.0.2.3")),
     86_280,
   );
   equal(h.calls.length, 2);
   h.advance(86_280_000);
-  equal((await h.request(basePayload(), forwarded("192.0.2.4"))).status, 200);
+  equal((await h.request(anonPayload(), forwarded("192.0.2.4"))).status, 200);
 });
 
 Deno.test("S2 anon quota rejections do not charge the other window ledger", async () => {
@@ -1084,7 +1100,7 @@ Deno.test("S2 anon quota rejections do not charge the other window ledger", asyn
     },
   });
   const request = (i: number) =>
-    h.request(basePayload(), forwarded(`192.0.2.${i}`));
+    h.request(anonPayload(), forwarded(`192.0.2.${i}`));
   equal((await request(1)).status, 200);
   await rateLimited(await request(1), 86_400);
   equal((await request(2)).status, 200);
@@ -1108,7 +1124,7 @@ Deno.test("S2 anon and authenticated quotas stay isolated in both directions", a
         OPENAI_PROXY_ANON_GLOBAL_PER_MINUTE: "1",
       },
     });
-    const anon = () => h.request(basePayload(), forwarded(ip));
+    const anon = () => h.request(anonPayload(), forwarded(ip));
     const user = () => h.request(basePayload(), { "x-forwarded-for": ip });
     const [first, second] = anonFirst ? [anon, user] : [user, anon];
     equal((await first()).status, 200);
@@ -1150,7 +1166,7 @@ Deno.test("S2 anon logs include caller type and IP hash without raw inputs", asy
   const ip = "192.0.2.123";
   const prompt = "private anon prompt phrase";
   const response = await h.request({
-    ...basePayload(),
+    ...anonPayload(),
     messages: [{ role: "user", content: prompt }],
   }, forwarded(ip));
   equal(response.status, 200);
@@ -1173,7 +1189,10 @@ Deno.test("S2 anon logs include caller type and IP hash without raw inputs", asy
   }
 });
 
-function trackedBody(headers: Record<string, string> = {}) {
+function trackedBody(
+  headers: Record<string, string> = {},
+  payload: unknown = basePayload(),
+) {
   let pulls = 0;
   const request = new Request("https://proxy.test", {
     method: "POST",
@@ -1182,7 +1201,7 @@ function trackedBody(headers: Record<string, string> = {}) {
       pull(controller) {
         pulls++;
         controller.enqueue(
-          new TextEncoder().encode(JSON.stringify(basePayload())),
+          new TextEncoder().encode(JSON.stringify(payload)),
         );
         controller.close();
       },
@@ -1225,8 +1244,8 @@ Deno.test("S2 anon global quota rejection does not pull a request body stream", 
   const h = bridgeHarness({
     env: { OPENAI_PROXY_ANON_GLOBAL_PER_MINUTE: "1" },
   });
-  equal((await h.request(basePayload(), forwarded("192.0.2.1"))).status, 200);
-  const body = trackedBody(forwarded("192.0.2.2"));
+  equal((await h.request(anonPayload(), forwarded("192.0.2.1"))).status, 200);
+  const body = trackedBody(forwarded("192.0.2.2"), anonPayload());
   await rateLimited(await h.handler(body.request), 60);
   equal(body.pulls(), 0);
   equal(h.calls.length, 1);
@@ -1313,17 +1332,20 @@ Deno.test("Luna uses one completion token limit and supported reasoning effort",
   equal(h.calls.length, 1);
 });
 
-Deno.test("only an explicit model error uses the Luna fallback", async () => {
+Deno.test("upstream model errors do not retry with a legacy Luna model", async () => {
   for (
-    const [status, code, attempts] of [
-      [404, "model_not_found", 2],
-      [400, "invalid_request_error", 1],
-      [429, "rate_limit_exceeded", 1],
-      [401, "invalid_api_key", 1],
+    const [status, code] of [
+      [404, "model_not_found"],
+      [400, "invalid_request_error"],
+      [429, "rate_limit_exceeded"],
+      [401, "invalid_api_key"],
     ] as const
   ) {
     let count = 0;
     const h = harness({
+      env: {
+        OPENAI_PROXY_ALLOWED_MODELS: "gpt-6-luna,gpt-5.6-luna",
+      },
       fetch: () =>
         Promise.resolve(
           ++count === 1
@@ -1332,11 +1354,9 @@ Deno.test("only an explicit model error uses the Luna fallback", async () => {
         ),
     });
     const response = await h.request({ ...basePayload(), model: "gpt-6-luna" });
-    equal(h.calls.length, attempts);
-    equal(response.status, attempts === 2 ? 200 : status);
-    if (attempts === 2) {
-      equal(h.calls[1].payload.model, "gpt-5.6-luna");
-      equal(h.calls[1].init.signal, h.calls[0].init.signal);
-    }
+    equal(h.calls.length, 1);
+    equal(response.status, status);
+    equal((await json(response)).error, "upstream_error");
+    equal(h.calls[0].payload.model, "gpt-6-luna");
   }
 });
