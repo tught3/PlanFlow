@@ -1,0 +1,42 @@
+name: ASC one-off set 1.1.15 ko whatsNew and submit
+on:
+  workflow_dispatch:
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Set ko whatsNew on 1.1.15 then submit build 212
+        shell: bash
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import argparse, importlib.util, json
+          spec = importlib.util.spec_from_file_location("sub", "scripts/asc-submit-review.py")
+          m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+          h = m._load_helpers()
+          kid, iss, key = h.resolve_credentials(argparse.Namespace(key_id=None, issuer_id=None, private_key_path=None, private_key_base64=None))
+          c = m.AscClient(h.make_token(key, kid, iss))
+          notes = json.load(open("config/store/ios-release-notes.json", encoding="utf-8"))
+          assert notes["version"] == "1.1.15"
+          apps = c.request("GET", "/apps?filter[bundleId]=com.fluxstudio.planflow")["data"]
+          app = apps[0]["id"]
+          vers = c.request("GET", f"/apps/{app}/appStoreVersions?filter[versionString]=1.1.15&filter[appStoreState]=PREPARE_FOR_SUBMISSION")["data"]
+          assert len(vers) == 1, len(vers)
+          locs = c.request("GET", f"/appStoreVersions/{vers[0]['id']}/appStoreVersionLocalizations")["data"]
+          ko = [l for l in locs if l["attributes"]["locale"] == "ko"]
+          assert len(ko) == 1
+          m._patch_localization(c, "appStoreVersionLocalizations", ko[0]["id"], {"whatsNew": notes["whatsNew"]["ko"]})
+          print("ko whatsNew set")
+          PY
+          python3 scripts/asc-submit-review.py --bundle-id com.fluxstudio.planflow --version 1.1.15 --build 212 --whats-new-file config/store/ios-release-notes.json --marketing-url https://fluxstudio.co.kr
