@@ -1333,7 +1333,13 @@ class _EventEditScreenState extends State<EventEditScreen> {
 
       try {
         debugPrint('EventEditScreen save before syncCurrentSession');
-        await authProvider.syncCurrentSession();
+        final session = Supabase.instance.client.auth.currentSession;
+        final expiry = session?.expiresAt;
+        if (session == null ||
+            expiry == null ||
+            expiry <= DateTime.now().millisecondsSinceEpoch ~/ 1000 + 300) {
+          await authProvider.syncCurrentSession();
+        }
         debugPrint('EventEditScreen save after syncCurrentSession');
       } catch (error) {
         debugPrint('EventEditScreen session sync failed before save: $error');
@@ -2655,6 +2661,7 @@ class _EventEditScreenState extends State<EventEditScreen> {
     bool resolvePreparationCoordinates = true,
     bool guided = false,
   }) async {
+    final widgetRefresh = _refreshHomeWidget(_repository, savedEvent);
     try {
       final settings = await SettingsRepository.supabase().fetchSettings(
         userId,
@@ -2707,7 +2714,7 @@ class _EventEditScreenState extends State<EventEditScreen> {
         unawaited(CalendarAutoSyncService().syncAfterEventSave(savedEvent));
         unawaited(preparation);
       }
-      final widgetRefreshed = await _refreshHomeWidget(_repository, savedEvent);
+      final widgetRefreshed = await widgetRefresh;
       debugPrint(
         'EventEditScreen post-save side effects finished: '
         'synced=${sideEffectResult.isFullySynced}, '

@@ -96,6 +96,7 @@ class CalendarStyleEventEditor extends StatefulWidget {
 }
 
 class _CalendarStyleEventEditorState extends State<CalendarStyleEventEditor> {
+  final GlobalKey _dateWheelKey = GlobalKey();
   final GlobalKey _classificationSectionKey = GlobalKey();
   final GlobalKey _detailsSectionKey = GlobalKey();
   final GlobalKey _alarmSectionKey = GlobalKey();
@@ -312,9 +313,19 @@ class _CalendarStyleEventEditorState extends State<CalendarStyleEventEditor> {
   }
 
   void _toggleTarget(CalendarDateTarget target) {
+    FocusScope.of(context).unfocus();
     setState(() {
       _activeTarget = _activeTarget == target ? null : target;
     });
+    if (_activeTarget != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final wheelContext = _dateWheelKey.currentContext;
+        if (wheelContext != null) {
+          unawaited(Scrollable.ensureVisible(wheelContext,
+              duration: const Duration(milliseconds: 250), alignment: 0.1));
+        }
+      });
+    }
   }
 
   void _applyDateTime(DateTime value) {
@@ -445,6 +456,7 @@ class _CalendarStyleEventEditorState extends State<CalendarStyleEventEditor> {
                   child: _activeTarget == null
                       ? const SizedBox.shrink()
                       : Padding(
+                          key: _dateWheelKey,
                           padding: const EdgeInsets.only(top: 12),
                           child: _InlineDateTimeWheel(
                             key: ValueKey(_activeTarget),

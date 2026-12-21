@@ -2,6 +2,32 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:planflow/services/voice_schedule_structure_service.dart';
 
 void main() {
+  test('earlier relative date is not replaced by a title date', () {
+    const service = VoiceScheduleStructureService();
+    expect(
+        service.extractDateRange('이번주 목요일에 원주병원 1월9일 심포지엄',
+            now: DateTime(2026, 12, 15)),
+        isNull);
+  });
+  test('applies relative year words to an absolute schedule date', () {
+    const service = VoiceScheduleStructureService();
+    final now = DateTime(2026, 12, 7, 9);
+
+    final nextYear = service.extractDateRange('내년 1월 6일 일정', now: now);
+    expect(nextYear?.startAt, DateTime(2027, 1, 6));
+    expect(nextYear?.matchedText, '내년 1월 6일');
+    expect(
+      service.stripDateRangeExpression('내년 1월 6일 일정', now: now),
+      '일정',
+    );
+    expect(service.extractDateRange('작년 1월 6일 일정', now: now)?.startAt,
+        DateTime(2025, 1, 6));
+    expect(service.extractDateRange('올해 12월 20일 일정', now: now)?.startAt,
+        DateTime(2026, 12, 20));
+    expect(service.extractDateRange('2028년 1월 6일 일정', now: now)?.startAt,
+        DateTime(2028, 1, 6));
+  });
+
   test('a clock anywhere in a dated utterance keeps it timed', () {
     const service = VoiceScheduleStructureService();
     for (final text in [
@@ -10,18 +36,16 @@ void main() {
     ]) {
       final result = service.analyze(text);
       // banned-ok: Fixed clock makes the date-range extraction fixture deterministic.
-      expect(service.extractDateRange(text, now: DateTime(2026, 6, 30)),
-          isNull, reason: text);
+      expect(service.extractDateRange(text, now: DateTime(2026, 6, 30)), isNull,
+          reason: text);
       expect(result.titleCandidate, contains('회의'));
     }
   });
 
   test('creation preserves a title containing a management verb', () {
     const service = VoiceScheduleStructureService();
-    expect(service.analyze('기획서 수정 회의 등록해줘').titleCandidate,
-        '기획서 수정 회의');
+    expect(service.analyze('기획서 수정 회의 등록해줘').titleCandidate, '기획서 수정 회의');
   });
-
 
   test('leaves 1일권 in titles and still recognizes dates with particles', () {
     const service = VoiceScheduleStructureService();
@@ -29,12 +53,12 @@ void main() {
     final now = DateTime(2026, 5, 7);
     expect(service.extractDateRange('1일권 구입', now: now), isNull);
     expect(service.normalizeLocalVoiceTitle('1일권 구입'), '1일권 구입');
-    expect(service.normalizeLocalVoiceTitle('내일 오후 2시 제휴 1일권 구입'),
-        '제휴 1일권 구입');
+    expect(service.normalizeLocalVoiceTitle('내일 오후 2시 제휴 1일권 구입'), '제휴 1일권 구입');
     for (final date in ['1일', '1일에']) {
-      expect(service.extractDateRange('$date 회의', now: now)?.startAt,
-      // banned-ok: Fixed expected date is tied to the fixture clock above.
-      DateTime(2026, 6, 1));
+      expect(
+          service.extractDateRange('$date 회의', now: now)?.startAt,
+          // banned-ok: Fixed expected date is tied to the fixture clock above.
+          DateTime(2026, 6, 1));
       expect(service.normalizeLocalVoiceTitle('$date 회의'), '회의');
     }
     expect(service.extractDateRange('1일 뒤 회의', now: now), isNull);
@@ -378,14 +402,16 @@ void main() {
       expect(
         service.stripDateRangeExpression(
           '5월 26일부터 6월 1일까지 원주집 임대',
-          now: DateTime(2026, 5, 23, 12), // banned-ok: deterministic parser reference.
+          now: DateTime(
+              2026, 5, 23, 12), // banned-ok: deterministic parser reference.
         ),
         '원주집 임대',
       );
       expect(
         service.stripDateRangeExpression(
           '부터 까지 원주집 임대',
-          now: DateTime(2026, 5, 23, 12), // banned-ok: deterministic parser reference.
+          now: DateTime(
+              2026, 5, 23, 12), // banned-ok: deterministic parser reference.
         ),
         '원주집 임대',
       );
@@ -437,21 +463,24 @@ void main() {
       expect(
         service.hasExplicitCrossDayIntent(
           '강남에서 2시간 동안 프로젝트 회의',
-          now: DateTime(2026, 5, 23, 12), // banned-ok: deterministic parser reference.
+          now: DateTime(
+              2026, 5, 23, 12), // banned-ok: deterministic parser reference.
         ),
         isFalse,
       );
       expect(
         service.hasExplicitCrossDayIntent(
           '오늘 밤 11시부터 내일 새벽 1시까지 서버 점검',
-          now: DateTime(2026, 5, 23, 12), // banned-ok: deterministic parser reference.
+          now: DateTime(
+              2026, 5, 23, 12), // banned-ok: deterministic parser reference.
         ),
         isTrue,
       );
       expect(
         service.hasExplicitCrossDayIntent(
           '5월 26일부터 6월 1일까지 원주집 임대',
-          now: DateTime(2026, 5, 23, 12), // banned-ok: deterministic parser reference.
+          now: DateTime(
+              2026, 5, 23, 12), // banned-ok: deterministic parser reference.
         ),
         isTrue,
       );

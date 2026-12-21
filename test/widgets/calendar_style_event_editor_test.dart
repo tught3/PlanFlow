@@ -5,6 +5,20 @@ import 'package:planflow/widgets/location_resolution_status.dart';
 import 'package:planflow/widgets/recurrence_selector.dart';
 
 void main() {
+  testWidgets('opening date wheel dismisses text field focus', (tester) async {
+    await tester.pumpWidget(_TestHost(
+        startAt: DateTime(2026, 5, 13, 9), endAt: DateTime(2026, 5, 13, 10)));
+    final field = find.byType(TextField).first;
+    await tester.tap(field);
+    await tester.pumpAndSettle();
+    final focus = tester.widget<TextField>(field).focusNode;
+    expect(focus?.hasFocus ?? FocusManager.instance.primaryFocus?.hasFocus,
+        isTrue);
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+    expect(focus?.hasFocus ?? false, isFalse);
+    expect(find.text('시작 시간 조정'), findsOneWidget);
+  });
   testWidgets('date wheel is hidden until a start or end field is tapped',
       (tester) async {
     await tester.pumpWidget(

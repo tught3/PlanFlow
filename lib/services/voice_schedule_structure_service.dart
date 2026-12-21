@@ -242,11 +242,14 @@ class VoiceScheduleStructureService {
   static const _dateStart = r'(?<![가-힣a-zA-Z0-9])';
   static const _dateEnd = koreanCalendarDateEnd;
   static final _dayToken = RegExp('$_dateStart'
-      r'(?:(?:\d{4})\s*년\s*)?\d{1,2}\s*일' '$_dateEnd');
+      r'(?:(?:\d{4})\s*년\s*)?\d{1,2}\s*일'
+      '$_dateEnd');
   static final _monthDayToken = RegExp('$_dateStart'
-      r'(?:(?:\d{4})\s*년\s*)?\d{1,2}\s*월\s*\d{1,2}\s*일' '$_dateEnd');
+      r'(?:(?:\d{4})\s*년\s*)?\d{1,2}\s*월\s*\d{1,2}\s*일'
+      '$_dateEnd');
   static final _leadingRelativeDate = RegExp(
-    r'^(?:(?:지금으로부터\s*)?\d{1,2}\s*(?:개월|달|월)\s*(?:뒤|후)|오늘|내일|모레|글피)'
+    r'^(?:(?:내년|작년|올해|금년|지난해)\s*\d{1,2}\s*월\s*\d{1,2}\s*일|'
+    r'(?:지금으로부터\s*)?\d{1,2}\s*(?:개월|달|월)\s*(?:뒤|후)|오늘|내일|모레|글피)'
     '$_dateEnd',
   );
   static final _timeParticle = RegExp(r'(?:부터|까지|에)(?![가-힣])');
@@ -259,6 +262,9 @@ class VoiceScheduleStructureService {
     _monthDayToken,
     _dayToken,
     RegExp(r'(?:지금으로부터\s*)?\d{1,2}\s*(?:개월|달|월)\s*(?:뒤|후)'),
+    RegExp(
+      r'(?<![가-힣])(?:내년|작년|올해|금년|지난해)\s*\d{1,2}\s*월\s*\d{1,2}\s*일',
+    ),
     RegExp(r'(?:오늘|내일|모레|글피)'),
     RegExp(r'(?:오전|오후|아침|점심|저녁|밤|새벽)'),
     RegExp(r'\d{1,2}\s*시(?:\s*(?:\d{1,2}\s*분?|반))?'),
@@ -377,6 +383,16 @@ class VoiceScheduleStructureService {
         isMultiDay: true,
       );
     }
+    final relativeDate =
+        RegExp(r'(?:이번\s*주|다음\s*주|다다음\s*주)\s*[월화수목금토일]요일|오늘|내일|모레')
+            .firstMatch(source);
+    final absoluteDate =
+        RegExp(r'\d{1,2}\s*월\s*\d{1,2}\s*일').firstMatch(source);
+    if (relativeDate != null &&
+        absoluteDate != null &&
+        relativeDate.start < absoluteDate.start) {
+      return null;
+    }
     final singleAbsoluteDate = _extractSingleAbsoluteDate(source, reference);
     if (singleAbsoluteDate != null) {
       return singleAbsoluteDate;
@@ -449,6 +465,7 @@ class VoiceScheduleStructureService {
     DateTime reference,
   ) {
     final match = RegExp(
+      r'(?:(?<yearContext>내년|작년|올해|금년|지난해)\s*)?'
       '$_dateStart'
       r'(?:(?<year>\d{4})\s*년\s*)?(?<month>\d{1,2})\s*월\s*(?<day>\d{1,2})\s*일'
       '$_dateEnd',
@@ -461,7 +478,14 @@ class VoiceScheduleStructureService {
     if (month == null || day == null) {
       return null;
     }
-    final year = int.tryParse(match.namedGroup('year') ?? '') ?? reference.year;
+    final explicitYear = int.tryParse(match.namedGroup('year') ?? '');
+    final yearContext = match.namedGroup('yearContext');
+    final year = explicitYear ??
+        switch (yearContext) {
+          '내년' => reference.year + 1,
+          '작년' || '지난해' => reference.year - 1,
+          _ => reference.year,
+        };
     final start = DateTime(year, month, day);
     if (start.year != year || start.month != month || start.day != day) {
       return null;
@@ -485,8 +509,11 @@ class VoiceScheduleStructureService {
   ) {
     // "3일 뒤/후"는 날짜의 일(day-of-month)이 아니라 상대 날짜(오늘로부터
     // N일 뒤)이므로 여기서 걸러내고 별도 상대 날짜 처리 경로로 넘긴다.
-    final match = RegExp('$_dateStart'
-      r'(?<day>\d{1,2})\s*일' '$_dateEnd' r'(?!\s*(?:뒤|후))',
+    final match = RegExp(
+      '$_dateStart'
+      r'(?<day>\d{1,2})\s*일'
+      '$_dateEnd'
+      r'(?!\s*(?:뒤|후))',
     ).firstMatch(source);
     if (match == null) {
       return null;
@@ -639,6 +666,9 @@ class VoiceScheduleStructureService {
   }) {
     var cleaned = text.replaceAll(RegExp(r'[\(\)\[\]{}]'), ' ');
     final patterns = <RegExp>[
+      RegExp(
+        r'(?<![가-힣])(?:내년|작년|올해|금년|지난해)\s*\d{1,2}\s*월\s*\d{1,2}\s*일',
+      ),
       _monthDayToken,
       RegExp(r'(?:오전|오후|아침|점심|저녁|밤|새벽)'),
       RegExp(r'\d{1,2}\s*시(?:\s*(?:\d{1,2}\s*분?|반))?'),

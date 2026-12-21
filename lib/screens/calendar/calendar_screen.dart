@@ -693,7 +693,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
       return;
     }
     _pendingOpenDaySheetDate = widget.suppressInitialDaySheet ? null : nextDate;
-    unawaited(_loadEvents(focusDate: nextDate));
+    _scheduleEventReload(nextDate);
   }
 
   @override
@@ -821,9 +821,24 @@ class _CalendarScreenState extends State<CalendarScreen> {
     return projection;
   }
 
+  bool _eventReloadScheduled = false;
+  DateTime? _scheduledEventFocus;
+
+  void _scheduleEventReload(DateTime? focusDate) {
+    _scheduledEventFocus = focusDate ?? _scheduledEventFocus;
+    if (_eventReloadScheduled) return;
+    _eventReloadScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _eventReloadScheduled = false;
+      final focus = _scheduledEventFocus;
+      _scheduledEventFocus = null;
+      if (mounted) unawaited(_loadEvents(focusDate: focus));
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   void _handleEventRefresh() {
-    final signal = EventRefreshBus.instance.latest.value;
-    unawaited(_loadEvents(focusDate: signal?.startAt));
+    _scheduleEventReload(EventRefreshBus.instance.latest.value?.startAt);
   }
 
   void _refreshCalendarViewCache({bool includeOverlayEvents = true}) {

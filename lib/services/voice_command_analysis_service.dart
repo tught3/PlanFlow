@@ -167,7 +167,8 @@ class VoiceCommandAnalysisService {
         _endpoint = endpoint ??
             Uri.parse('${AppEnv.supabaseUrl}/functions/v1/openai-proxy'),
         _now = now ?? planflowNow,
-        _accessTokenForTesting = accessTokenForTesting, // banned-ok: test injection callback parameter
+        _accessTokenForTesting =
+            accessTokenForTesting, // banned-ok: test injection callback parameter
         _sessionBudget = VoiceAnalysisRequestBudget(
           maxAiRequests: maxAiRequests,
         );
@@ -303,6 +304,7 @@ class VoiceCommandAnalysisService {
     final content = await _requestCompletion(
       systemPrompt: _voiceCommandAnalysisPrompt,
       userPrompt: jsonEncode(<String, dynamic>{
+        'current_local_datetime': _now().toIso8601String(),
         'stage': stage.name,
         'context': context.name,
         'text': normalized,
@@ -552,7 +554,13 @@ class VoiceCommandAnalysisService {
           now: _now(),
         ) ??
         _voiceScheduleStructureService.extractDateRange(rawText, now: _now());
+    final relativeCue = RegExp(
+            r'(?:내년|작년|올해|금년|지난해)\s*\d{1,2}\s*월|(?:이번\s*주|다음\s*주|다다음\s*주)\s*[월화수목금토일]요일')
+        .hasMatch(rawText);
+    final relativeStartAt =
+        relativeCue ? gpt.inferStartAtFromRawText(rawText) : null;
     final inferredStartAt = localDateRange?.startAt ??
+        relativeStartAt ??
         _parseDateTime(source['start_at']) ??
         fallbackStartAt ??
         gpt.inferStartAtFromRawText(normalizedText) ??
@@ -563,13 +571,24 @@ class VoiceCommandAnalysisService {
     final titleSource = _extractContentClause(rangeStrippedText) ??
         _stripExplicitMemoClause(rangeStrippedText);
     final structured = _voiceScheduleStructureService.analyze(titleSource);
-    final sourceTitle = _normalizeText(
-      _voiceScheduleStructureService.stripDateRangeExpression(
-        source['title']?.toString() ?? '',
-        now: _now(),
-      ),
-      null,
+    var sourceTitleText =
+        _voiceScheduleStructureService.stripDateRangeExpression(
+      source['title']?.toString() ?? '',
+      now: _now(),
     );
+    // A local fallback title can retain the relative-year word after dropping
+    // the numeric date (for example, "내년 회의"). Remove it only when the
+    // utterance contains a complete relative-year date.
+    final relativeYearContext = RegExp(
+      r'^(내년|작년|올해|금년|지난해)\s*',
+    ).firstMatch(localDateRange?.matchedText ?? '')?.group(1);
+    if (relativeYearContext != null) {
+      sourceTitleText = sourceTitleText.replaceFirst(
+        RegExp(r'(^|\s)' + RegExp.escape(relativeYearContext) + r'(?=\s|$)'),
+        ' ',
+      );
+    }
+    final sourceTitle = _normalizeText(sourceTitleText, null);
     final title = sourceTitle.isNotEmpty
         ? _deriveLocalTitle(
             sourceTitle,
@@ -1162,7 +1181,8 @@ class VoiceCommandAnalysisService {
     try {
       String? accessToken;
       try {
-        accessToken = _accessTokenForTesting != null // banned-ok: runtime lookup via the test callback or the current session
+        accessToken = _accessTokenForTesting !=
+                null // banned-ok: runtime lookup via the test callback or the current session
             ? await _accessTokenForTesting()
             : Supabase.instance.client.auth.currentSession?.accessToken;
       } catch (_) {
@@ -1170,29 +1190,32 @@ class VoiceCommandAnalysisService {
       }
       if (accessToken == null || accessToken.isEmpty) {
         debugPrint('VoiceCommandAnalysisService stage=anon_fallback');
-        accessToken = AppEnv.supabaseAnonKey; // banned-ok: AppEnv accessor reference
+        accessToken =
+            AppEnv.supabaseAnonKey; // banned-ok: AppEnv accessor reference
       }
       final model = RemoteConfigService.gptModel;
-      final response = await client.post(
-        _endpoint,
-        headers: <String, String>{
-          'Authorization': 'Bearer $accessToken',
-          'apikey': AppEnv.supabaseAnonKey,
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode(<String, dynamic>{
-          'model': model,
-          if (RemoteConfigService.usesCompletionTokenLimit(model))
-            'max_completion_tokens': _analysisCompletionTokenLimit,
-          if (RemoteConfigService.usesLunaReasoning(model))
-            'reasoning_effort': 'none',
-          'messages': <Map<String, String>>[
-            <String, String>{'role': 'system', 'content': systemPrompt},
-            <String, String>{'role': 'user', 'content': userPrompt},
-          ],
-          if (responseFormat != null) 'response_format': responseFormat,
-        }),
-      ).timeout(const Duration(seconds: 20));
+      final response = await client
+          .post(
+            _endpoint,
+            headers: <String, String>{
+              'Authorization': 'Bearer $accessToken',
+              'apikey': AppEnv.supabaseAnonKey,
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(<String, dynamic>{
+              'model': model,
+              if (RemoteConfigService.usesCompletionTokenLimit(model))
+                'max_completion_tokens': _analysisCompletionTokenLimit,
+              if (RemoteConfigService.usesLunaReasoning(model))
+                'reasoning_effort': 'none',
+              'messages': <Map<String, String>>[
+                <String, String>{'role': 'system', 'content': systemPrompt},
+                <String, String>{'role': 'user', 'content': userPrompt},
+              ],
+              if (responseFormat != null) 'response_format': responseFormat,
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         return null;

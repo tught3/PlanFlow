@@ -1,3 +1,4 @@
+import 'event_prefetch_service.dart';
 import 'package:flutter/foundation.dart';
 
 class EventRefreshSignal {
@@ -29,6 +30,7 @@ class EventRefreshBus {
     String? eventId,
     DateTime? startAt,
   }) {
+    EventPrefetchService().invalidate();
     latest.value = EventRefreshSignal(
       sequence: ++_sequence,
       reason: reason,

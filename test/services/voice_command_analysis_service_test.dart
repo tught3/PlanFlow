@@ -20,7 +20,11 @@ void main() {
       ('a signed-in session', () async => sessionValue, false),
       ('no session', () async => null, true),
       ('an empty access token', () async => '', true),
-      ('a failed lookup', () async => throw StateError(lookupErrorMarker), true),
+      (
+        'a failed lookup',
+        () async => throw StateError(lookupErrorMarker),
+        true
+      ),
     ];
 
     for (final (description, readAccessToken, usesAnon) in authCases) {
@@ -56,7 +60,9 @@ void main() {
         expect(request.body, isNot(contains(sessionValue)));
         expect(
           logs.where((line) => line?.contains('stage=anon_fallback') ?? false),
-          usesAnon ? const ['VoiceCommandAnalysisService stage=anon_fallback'] : isEmpty,
+          usesAnon
+              ? const ['VoiceCommandAnalysisService stage=anon_fallback']
+              : isEmpty,
         );
         expect(logs.join('\n'), isNot(contains(sessionValue)));
         expect(logs.join('\n'), isNot(contains(lookupErrorMarker)));
@@ -810,6 +816,43 @@ void main() {
       );
       expect(parsed['is_all_day'], isTrue);
       expect(parsed['is_multi_day'], isTrue);
+    });
+
+    test('local analysis resolves relative dates and times', () async {
+      final service = VoiceCommandAnalysisService(
+          endpoint: Uri.parse(_proxyEndpoint),
+          now: () => DateTime(2026, 12, 15, 9),
+          maxAiRequests: 0);
+      for (final entry in <String, DateTime>{
+        '이번주 목요일에 오후1시에 원주세브란스기독병원에서 김형원교수님 1월9일 심포지엄 모객':
+            DateTime(2026, 12, 17, 13),
+        '내년 1월2일 오후1시에 일정': DateTime(2027, 1, 2, 13),
+      }.entries) {
+        final result = await service.analyze(entry.key,
+            stage: VoiceCommandAnalysisStage.complete);
+        expect(result.toParsedScheduleMap()['start_at'],
+            entry.value.toIso8601String());
+      }
+    });
+
+    test('local voice analysis applies 내년 to an explicit schedule date',
+        () async {
+      final service = VoiceCommandAnalysisService(
+        endpoint: Uri.parse(_proxyEndpoint),
+        now: () => DateTime(2026, 12, 7, 9, 0),
+        maxAiRequests: 0,
+      );
+
+      final result = await service.analyze(
+        '내년 1월 6일 회의 일정 추가해줘',
+        stage: VoiceCommandAnalysisStage.complete,
+      );
+      final parsed = result.toParsedScheduleMap();
+
+      expect(result.method, VoiceCommandAnalysisMethod.local);
+      expect(parsed['title'], '회의');
+      expect(parsed['start_at'], DateTime(2027, 1, 6).toIso8601String());
+      expect(parsed['is_all_day'], isTrue);
     });
 
     test(

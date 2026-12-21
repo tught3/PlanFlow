@@ -69,7 +69,8 @@ class GptService {
         _voiceCorrectionLearningService = voiceCorrectionLearningService ??
             const VoiceCorrectionLearningService(),
         _usageGuard = usageGuard,
-        _accessTokenForTesting = accessTokenForTesting; // banned-ok: test injection callback parameter
+        _accessTokenForTesting =
+            accessTokenForTesting; // banned-ok: test injection callback parameter
 
   final http.Client? _client;
   final Uri _endpoint;
@@ -356,7 +357,8 @@ class GptService {
 
       String? accessToken;
       try {
-        accessToken = _accessTokenForTesting != null // banned-ok: runtime lookup via the test callback or the current session
+        accessToken = _accessTokenForTesting !=
+                null // banned-ok: runtime lookup via the test callback or the current session
             ? await _accessTokenForTesting()
             : Supabase.instance.client.auth.currentSession?.accessToken;
       } catch (_) {
@@ -364,13 +366,15 @@ class GptService {
       }
       if (accessToken == null || accessToken.isEmpty) {
         debugPrint('GptService parse_completion stage=anon_fallback');
-        accessToken = AppEnv.supabaseAnonKey; // banned-ok: AppEnv accessor reference
+        accessToken =
+            AppEnv.supabaseAnonKey; // banned-ok: AppEnv accessor reference
       }
       final requestModel = model ?? _model;
       // banned-ok: This names an API payload field; it is not a credential or token value.
-      final tokenLimitField = RemoteConfigService.usesCompletionTokenLimit(requestModel)
-          ? 'max_completion_tokens'
-          : 'max_tokens';
+      final tokenLimitField =
+          RemoteConfigService.usesCompletionTokenLimit(requestModel)
+              ? 'max_completion_tokens'
+              : 'max_tokens';
       final response = await client
           .post(
             _endpoint,
@@ -701,7 +705,8 @@ class GptService {
 
   /// 공용 시각 파서에서 분 생략과 명시적인 0분을 구분한다.
   bool _hasExplicitMinuteExpressionInAmbiguousMeridiemTime(String rawText) {
-    final parts = koreanClockTimeParts(_normalizeKoreanText(rawText)).firstOrNull;
+    final parts =
+        koreanClockTimeParts(_normalizeKoreanText(rawText)).firstOrNull;
     return parts != null && parts.period == null && parts.hasExplicitMinute;
   }
 
@@ -778,8 +783,17 @@ class GptService {
     final structured = _voiceScheduleStructureService
         .analyze(contentClause ?? normalizedRawText);
     final rawTitle = schedule['title']?.toString();
+    final titleSource = rawTitle != null &&
+            RegExp(
+              r'(내년|작년|올해|금년|지난해)\s*\d{1,2}\s*월\s*\d{1,2}\s*일',
+            ).hasMatch(rawText)
+        ? rawTitle.replaceFirst(
+            RegExp(r'^(내년|작년|올해|금년|지난해)\s*'),
+            '',
+          )
+        : rawTitle;
     final normalizedTitle = _normalizeScheduleTitle(
-      rawTitle,
+      titleSource,
       contentClause ?? normalizedRawText,
       structured: structured,
     );
@@ -1198,7 +1212,8 @@ $_scheduleSystemPrompt
   // 해석 보정은 P6(_applyAmbiguousMeridiemHourCorrection)이 별도로,
   // GPT 응답 이후 단계에서 수행한다.
   KoreanClockTime? _extractAmbiguousMeridiemClock(String rawText) {
-    final parts = koreanClockTimeParts(_normalizeKoreanText(rawText)).firstOrNull;
+    final parts =
+        koreanClockTimeParts(_normalizeKoreanText(rawText)).firstOrNull;
     if (parts == null || parts.period != null) return null;
     return _clockTimeFromParts(parts, applyUnmarkedPmDefault: false);
   }
@@ -1371,8 +1386,8 @@ $_scheduleSystemPrompt
         return 'FREQ=MONTHLY;BYDAY=$ordinal$day';
       }
     }
-    final monthlyDay = RegExp(r'(?:매월|매달(?!기|아|려|리|렸|린|며))\s*(\d{1,2})일')
-        .firstMatch(text);
+    final monthlyDay =
+        RegExp(r'(?:매월|매달(?!기|아|려|리|렸|린|며))\s*(\d{1,2})일').firstMatch(text);
     if (monthlyDay != null) {
       return 'FREQ=MONTHLY;BYMONTHDAY=${monthlyDay.group(1)}';
     }
@@ -1474,7 +1489,8 @@ $_scheduleSystemPrompt
 
   DateTime? _extractRelativeOffsetFromText(String text, DateTime now) {
     final offset = koreanRelativeTimeOffset(text);
-    return offset == null && !RegExp(r'(?<![가-힣])반\s*(?:뒤|후)(?![가-힣])').hasMatch(text)
+    return offset == null &&
+            !RegExp(r'(?<![가-힣])반\s*(?:뒤|후)(?![가-힣])').hasMatch(text)
         ? null
         : now.add(offset ?? const Duration(minutes: 30));
   }
@@ -1482,6 +1498,14 @@ $_scheduleSystemPrompt
   DateTime? _extractDateFromText(String text, DateTime now) {
     final today = DateTime(now.year, now.month, now.day);
 
+    final explicitPosition =
+        RegExp(r'\d{1,2}\s*월\s*\d{1,2}\s*일').firstMatch(text)?.start;
+    final relativeMatch =
+        RegExp(r'(?:이번\s*주|다음\s*주|다다음\s*주)\s*[월화수목금토일]요일').firstMatch(text);
+    if (relativeMatch != null &&
+        (explicitPosition == null || relativeMatch.start < explicitPosition)) {
+      return _extractWeekdayOffset(relativeMatch.group(0)!);
+    }
     final relativeWeek = _extractRelativeWeekDate(text, now);
     if (relativeWeek != null) {
       return relativeWeek;
@@ -1550,7 +1574,7 @@ $_scheduleSystemPrompt
     if (monthOffset != null) return monthOffset;
 
     final explicitDate = RegExp(
-      r'(?<![가-힣a-zA-Z0-9])(?:(?<year>\d{4})년\s*)?(?<month>\d{1,2})월\s*(?<day>\d{1,2})일'
+      r'(?<![가-힣a-zA-Z0-9])(?:(?<yearContext>내년|작년|올해|금년|지난해)\s*)?(?:(?<year>\d{4})년\s*)?(?<month>\d{1,2})월\s*(?<day>\d{1,2})일'
       '$koreanCalendarDateEnd',
     ).firstMatch(text);
     if (explicitDate != null) {
@@ -1560,9 +1584,16 @@ $_scheduleSystemPrompt
       final month = int.tryParse(monthText ?? '');
       final day = int.tryParse(dayText ?? '');
       if (month != null && day != null) {
-        final year = int.tryParse(yearText ?? '') ?? now.year;
+        final context = explicitDate.namedGroup('yearContext');
+        final year = int.tryParse(yearText ?? '') ??
+            switch (context) {
+              '내년' => now.year + 1,
+              '작년' || '지난해' => now.year - 1,
+              _ => now.year
+            };
         var candidate = DateTime(year, month, day);
         if (yearText == null &&
+            context == null &&
             candidate.isBefore(today) &&
             candidate.year == now.year) {
           candidate = DateTime(year + 1, month, day);
@@ -1678,7 +1709,8 @@ $_scheduleSystemPrompt
     final parts = koreanClockTimeParts(text).firstOrNull;
     return parts == null
         ? null
-        : _clockTimeFromParts(parts, applyUnmarkedPmDefault: (parts.hour ?? 0) <= 6);
+        : _clockTimeFromParts(parts,
+            applyUnmarkedPmDefault: (parts.hour ?? 0) <= 6);
   }
 
   KoreanClockTime? _clockTimeFromParts(

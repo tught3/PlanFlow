@@ -10,6 +10,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:planflow/core/env.dart';
 import 'package:planflow/services/api_usage_guard.dart';
 import 'package:planflow/services/gpt_service.dart';
+import 'package:planflow/services/stt_service.dart';
 import 'package:planflow/services/voice_text_cleanup_service.dart';
 
 const String _proxyEndpoint =
@@ -45,7 +46,11 @@ void main() {
       ('a signed-in session', () async => sessionValue, false),
       ('no session', () async => null, true),
       ('an empty access token', () async => '', true),
-      ('a failed lookup', () async => throw StateError(lookupErrorMarker), true),
+      (
+        'a failed lookup',
+        () async => throw StateError(lookupErrorMarker),
+        true
+      ),
     ];
 
     for (final (description, readAccessToken, usesAnon) in authCases) {
@@ -81,7 +86,9 @@ void main() {
         expect(request.body, isNot(contains(sessionValue)));
         expect(
           logs.where((line) => line?.contains('stage=anon_fallback') ?? false),
-          usesAnon ? const ['GptService parse_completion stage=anon_fallback'] : isEmpty,
+          usesAnon
+              ? const ['GptService parse_completion stage=anon_fallback']
+              : isEmpty,
         );
         expect(logs.join('\n'), isNot(contains(sessionValue)));
         expect(logs.join('\n'), isNot(contains(lookupErrorMarker)));
@@ -103,7 +110,8 @@ void main() {
       return GptService(
         client: client,
         endpoint: Uri.parse(_proxyEndpoint),
-        now: () => DateTime(2026, 5, 1, 9), // banned-ok: Fixed calendar regression fixture; independent of current clock.
+        now: () => DateTime(2026, 5, 1,
+            9), // banned-ok: Fixed calendar regression fixture; independent of current clock.
       );
     }
 
@@ -328,7 +336,7 @@ void main() {
 
         final body = jsonDecode(request.body) as Map<String, dynamic>;
         expect(body['model'], 'gpt-6-luna');
-      expect(body['reasoning_effort'], 'none');
+        expect(body['reasoning_effort'], 'none');
 
         return http.Response(
           jsonEncode(<String, dynamic>{
@@ -1038,8 +1046,7 @@ void main() {
       expect(parsedStartAt.minute, 30);
     });
 
-    test(
-        'only an explicit minute overrides the GPT minute', () async {
+    test('only an explicit minute overrides the GPT minute', () async {
       final today = DateTime.now();
       final now = DateTime(today.year, today.month, today.day, 9);
       final modelStart = DateTime(now.year, now.month, now.day, 20, 20);
@@ -1242,6 +1249,18 @@ void main() {
       expect(parsedStartAt, now.add(const Duration(hours: 1)));
     });
 
+    test('prioritizes relative weekdays and relative years', () {
+      final service = GptService(now: () => DateTime(2026, 12, 15, 9));
+      expect(
+          service.inferStartAtFromRawText(
+              '이번주 목요일에 오후1시에 원주세브란스기독병원에서 김형원교수님 1월9일 심포지엄 모객'),
+          DateTime(2026, 12, 17, 13));
+      expect(service.inferStartAtFromRawText('내년 1월2일 오후1시에 일정'),
+          DateTime(2027, 1, 2, 13));
+      expect(service.inferStartAtFromRawText('내년 12월20일 오후1시에 일정'),
+          DateTime(2027, 12, 20, 13));
+    });
+
     test('public local inference handles relative hour offsets', () {
       final now = DateTime(2026, 5, 7, 9, 30);
       final service = GptService(
@@ -1419,9 +1438,10 @@ void main() {
       );
       // banned-ok: Fixed expected dates pin relative-date parsing to the injected fixture clock.
       expect(service.inferStartAtFromRawText('8시 출근'), DateTime(2026, 5, 8, 8));
-      expect(service.inferStartAtFromRawText('9시 위내시경'),
-      // banned-ok: Fixed expected date pins next-day inference to the injected fixture clock.
-      DateTime(2026, 5, 8, 9));
+      expect(
+          service.inferStartAtFromRawText('9시 위내시경'),
+          // banned-ok: Fixed expected date pins next-day inference to the injected fixture clock.
+          DateTime(2026, 5, 8, 9));
     });
 
     test('distinguishes day tokens from duration products and offsets', () {
@@ -1434,9 +1454,11 @@ void main() {
       // banned-ok: Fixed expected dates pin relative-date parsing to the injected fixture clock.
       expect(service.inferStartAtFromRawText('1일 회의'), DateTime(2026, 6, 1, 9));
       // banned-ok: Fixed expected dates pin relative-date parsing to the injected fixture clock.
-      expect(service.inferStartAtFromRawText('1일에 회의'), DateTime(2026, 6, 1, 9));
+      expect(
+          service.inferStartAtFromRawText('1일에 회의'), DateTime(2026, 6, 1, 9));
       // banned-ok: Fixed expected dates pin relative-date parsing to the injected fixture clock.
-      expect(service.inferStartAtFromRawText('1일 뒤 회의'), DateTime(2026, 5, 8, 9));
+      expect(
+          service.inferStartAtFromRawText('1일 뒤 회의'), DateTime(2026, 5, 8, 9));
     });
 
     test('오전/오후를 명시하면 기존처럼 다음날로 넘긴다(반대 해석 우선 안 함)', () {
@@ -1479,7 +1501,8 @@ void main() {
     // 각 케이스는 "이미 지났다" 롤오버 분기(967행 근처)에 우연히 걸리지
     // 않도록 now를 신중히 골랐다(각 서브케이스 주석 참고).
 
-    test('local inference defaults 1–6 to afternoon and keeps upcoming 7–11', () {
+    test('local inference defaults 1–6 to afternoon and keeps upcoming 7–11',
+        () {
       final now = DateTime(2026, 5, 18, 6, 30); // banned-ok: fixed test clock
       final service = GptService(
         endpoint: Uri.parse(_proxyEndpoint),
@@ -1519,9 +1542,9 @@ void main() {
       );
     });
 
-    test('P8(ii) 무표기 12시는 정오 예외로 유지되고 자정으로 밀리지 않는다',
-        () {
-      final now = DateTime(2026, 5, 18, 9, 30); // banned-ok: 결정론적 now 주입값, 실제 시계 아님(P8)
+    test('P8(ii) 무표기 12시는 정오 예외로 유지되고 자정으로 밀리지 않는다', () {
+      final now =
+          DateTime(2026, 5, 18, 9, 30); // banned-ok: 결정론적 now 주입값, 실제 시계 아님(P8)
       final service = GptService(
         endpoint: Uri.parse(_proxyEndpoint),
         now: () => now,
@@ -1538,7 +1561,8 @@ void main() {
       // 00:00)이 now와 같아(엄격한 이전이 아님) 967행 근처의 롤오버 분기가
       // 발동하지 않게 한다. 이 롤오버 자체는 이번 정책 변경과 무관한
       // 기존 동작이다(무표기 시각이 이미 지났으면 다음날로 미룸).
-      final now = DateTime(2026, 5, 18); // banned-ok: 결정론적 now 주입값, 실제 시계 아님(P8)
+      final now =
+          DateTime(2026, 5, 18); // banned-ok: 결정론적 now 주입값, 실제 시계 아님(P8)
       final service = GptService(
         endpoint: Uri.parse(_proxyEndpoint),
         now: () => now,
@@ -1554,11 +1578,11 @@ void main() {
       );
     });
 
-    test('P8(iv) 명시적 오전/오후/새벽 표기는 이 기본값의 영향을 받지 않는다',
-        () {
+    test('P8(iv) 명시적 오전/오후/새벽 표기는 이 기본값의 영향을 받지 않는다', () {
       // now를 자정 직후(00:01)로 둬서 08:00/15:00/04:00 후보가 모두 아직
       // 지나지 않게 한다.
-      final now = DateTime(2026, 5, 18, 0, 1); // banned-ok: 결정론적 now 주입값, 실제 시계 아님(P8)
+      final now =
+          DateTime(2026, 5, 18, 0, 1); // banned-ok: 결정론적 now 주입값, 실제 시계 아님(P8)
       final service = GptService(
         endpoint: Uri.parse(_proxyEndpoint),
         now: () => now,
@@ -1584,7 +1608,8 @@ void main() {
       // now=17:00이면 오늘 16:00(오후로 기본 해석된 "4시" 후보)은 이미
       // 지났으므로 다음날로 미뤄진다. P2 이전 버그였다면 다음날 04:00(오전
       // 해석)이 됐겠지만, 이제는 다음날 16:00(오후 해석 유지)이어야 한다.
-      final now = DateTime(2026, 5, 18, 17); // banned-ok: 결정론적 now 주입값, 실제 시계 아님(P8)
+      final now =
+          DateTime(2026, 5, 18, 17); // banned-ok: 결정론적 now 주입값, 실제 시계 아님(P8)
       final service = GptService(
         endpoint: Uri.parse(_proxyEndpoint),
         now: () => now,
@@ -1712,6 +1737,54 @@ void main() {
       );
       expect(result['is_all_day'], isTrue);
       expect(result['is_multi_day'], isTrue);
+    });
+
+    test('voice transcript year context controls the final saved schedule date',
+        () async {
+      final client = MockClient((request) async {
+        return http.Response(
+          jsonEncode(<String, dynamic>{
+            'choices': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'message': <String, dynamic>{
+                  'content': jsonEncode(<String, dynamic>{
+                    'title': '내년 회의',
+                    // Deliberately wrong AI year: the transcript's explicit
+                    // relative-year cue must win during final normalization.
+                    'start_at': '2026-01-06T09:00:00.000',
+                    'end_at': null,
+                    'is_all_day': false,
+                    'is_multi_day': false,
+                    'supplies': <String>[],
+                    'pre_actions': <Map<String, dynamic>>[],
+                  }),
+                },
+              },
+            ],
+          }),
+          200,
+          headers: <String, String>{'content-type': 'application/json'},
+        );
+      });
+      final service = GptService(
+        client: client,
+        endpoint: Uri.parse(_proxyEndpoint),
+        now: () => DateTime(2026, 12, 7, 9),
+      );
+
+      final recognizedTranscript =
+          SttService.normalizeVoiceTranscript('내년 1월 6일 회의 일정 추가해줘');
+      final cleanedTranscript =
+          VoiceTextCleanupService.cleanLocally(recognizedTranscript)
+              .cleanedText;
+      final savedSchedule = await service.parseSchedule(cleanedTranscript);
+
+      expect(cleanedTranscript, '내년 1월 6일 회의 일정 추가해줘');
+      expect(savedSchedule['title'], '회의');
+      expect(
+          savedSchedule['start_at'], DateTime(2027, 1, 6, 9).toIso8601String());
+      expect(savedSchedule['is_all_day'], isTrue);
+      expect(savedSchedule['is_multi_day'], isFalse);
     });
 
     test('drops an AI-only overnight end time for a normal voice schedule',

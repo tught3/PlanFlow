@@ -17,6 +17,7 @@ class EventPrefetchService {
 
   final Map<String, _EventPrefetchEntry> _cacheByUserId =
       <String, _EventPrefetchEntry>{};
+  int _generation = 0;
   final Set<String> _warmingUserIds = <String>{};
 
   Future<void> warmUp(
@@ -30,10 +31,12 @@ class EventPrefetchService {
     // Claim before the first await so auth listeners cannot enqueue duplicate
     // warmups for the same user while onboarding is still deferred.
     _warmingUserIds.add(resolvedUserId);
+    final generation = _generation;
     await startupRouteGate.startupWorkAllowedWhenIdle;
     try {
       final events = await (repository ?? EventRepository.supabase())
           .listEvents(userId: resolvedUserId);
+      if (generation != _generation) return;
       // A transient empty/partial warm-up response must not erase a fresh
       // snapshot that the CalendarScreen can already render immediately.
       // The screen performs the same protection for its foreground reload;
@@ -84,14 +87,13 @@ class EventPrefetchService {
   }
 
   void invalidate({String? userId}) {
+    _generation++;
     final resolvedUserId = userId?.trim();
     if (resolvedUserId != null && resolvedUserId.isNotEmpty) {
       _cacheByUserId.remove(resolvedUserId);
-      _warmingUserIds.remove(resolvedUserId);
       return;
     }
     _cacheByUserId.clear();
-    _warmingUserIds.clear();
   }
 }
 

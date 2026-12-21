@@ -743,7 +743,25 @@ class SupabaseEventRepository extends EventRepository {
 
     final resolvedUserId = _resolveUserId(userId);
     final normalizedExcludedEventId = excludedEventId?.trim();
-    final events = await listEvents(userId: resolvedUserId);
+    final upper = rangeEnd.toUtc().toIso8601String();
+    final lower = rangeStart.toUtc().toIso8601String();
+    final fallbackLower =
+        rangeStart.toUtc().subtract(const Duration(days: 1)).toIso8601String();
+    final rows =
+        await _withEventSchema<List<dynamic>>((schema) => collectEventPages(
+              (from, to) => _client
+                  .from(_tableName)
+                  .select(_columnsFor(schema))
+                  .eq('user_id', resolvedUserId)
+                  .lt('start_at', upper)
+                  .or(schema == _EventSchema.legacy
+                      ? 'end_at.gte.$lower,and(end_at.is.null,start_at.gte.$fallbackLower)'
+                      : 'recurrence_rule.not.is.null,end_at.gte.$lower,and(end_at.is.null,start_at.gte.$fallbackLower)')
+                  .order('start_at', ascending: true)
+                  .order('id', ascending: true)
+                  .range(from, to),
+            ));
+    final events = rows.map((row) => EventModel.fromJson(_rowAsJson(row)));
     return events.where((event) {
       if (normalizedExcludedEventId != null &&
           normalizedExcludedEventId.isNotEmpty &&
