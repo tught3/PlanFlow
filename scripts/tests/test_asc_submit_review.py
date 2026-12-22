@@ -102,11 +102,14 @@ def target_item(version_id="v1"):
 
 
 class SubmissionTests(unittest.TestCase):
-    def run_submit(self, fake, version="1.1.3", build="55", dry_run=False):
+    def run_submit(self, fake, version="1.1.3", build="55", dry_run=False,
+                   whats_new="fixture release notes", allow_overwrite_release_notes=False):
         client = asc.AscClient("fixture-token", fake)
-        notes = {"version": version, "localizations": {"ko": "fixture release notes"}}
+        notes = {"version": version, "localizations": {"ko": whats_new}}
         result = asc.submit(client, "com.example.app", version, build, whats_new=notes,
-                            marketing_url="https://fluxstudio.co.kr", dry_run=dry_run, sleep=lambda _: None, max_polls=1)
+                            marketing_url="https://fluxstudio.co.kr", dry_run=dry_run,
+                            allow_overwrite_release_notes=allow_overwrite_release_notes,
+                            sleep=lambda _: None, max_polls=1)
         return client, result
 
     def test_rejects_invalid_version_and_build(self):
@@ -164,6 +167,61 @@ class SubmissionTests(unittest.TestCase):
             self.run_submit(fake)
         self.assertFalse(any(route == "/appStoreVersionLocalizations/l1" for _, route in fake.writes))
         self.assertFalse(any(route == "/reviewSubmissions" for _, route in fake.writes))
+
+    def test_different_existing_release_notes_fail_closed_by_default(self):
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "previous release notes"
+        with self.assertRaisesRegex(asc.SubmissionError, "BLOCKED_RELEASE_NOTES_MISMATCH"):
+            self.run_submit(fake, whats_new="new release notes")
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "previous release notes")
+
+    def test_allow_overwrite_release_notes_replaces_different_existing_notes(self):
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "previous release notes"
+        client, result = self.run_submit(fake, whats_new="new release notes",
+                                         allow_overwrite_release_notes=True)
+        self.assertEqual(result["marker"], "APP_STORE_SUBMITTED")
+        self.assertEqual(fake.version["build"], "b1")
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "new release notes")
+        self.assertIn(("PATCH", "/appStoreVersionLocalizations/l1"), fake.writes)
+        self.assertEqual(client.writes, len(fake.writes))
+
+    def test_allow_overwrite_release_notes_still_blocks_marketing_url_mismatch(self):
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "previous release notes"
+        fake.localization["attributes"]["marketingUrl"] = "https://other.example"
+        with self.assertRaisesRegex(asc.SubmissionError, "BLOCKED_MARKETING_URL_MISMATCH"):
+            self.run_submit(fake, whats_new="new release notes", allow_overwrite_release_notes=True)
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "previous release notes")
+        self.assertEqual(fake.localization["attributes"]["marketingUrl"], "https://other.example")
+
+    def test_allow_overwrite_release_notes_does_not_patch_matching_notes(self):
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "same release notes"
+        fake.localization["attributes"]["marketingUrl"] = "https://fluxstudio.co.kr"
+        client, result = self.run_submit(fake, whats_new="same release notes",
+                                         allow_overwrite_release_notes=True)
+        self.assertEqual(result["marker"], "APP_STORE_SUBMITTED")
+        self.assertFalse(any(route == "/appStoreVersionLocalizations/l1" for _, route in fake.writes))
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "same release notes")
+
+    def test_dry_run_with_allow_overwrite_release_notes_is_read_only(self):
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "previous release notes"
+        client, result = self.run_submit(fake, dry_run=True, whats_new="new release notes",
+                                         allow_overwrite_release_notes=True)
+        self.assertEqual(result["marker"], "DRY_RUN_PASS")
+        self.assertEqual(client.writes, 0)
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "previous release notes")
+
+    def test_cli_allow_overwrite_release_notes_defaults_false_and_opts_in(self):
+        base = ["--bundle-id", "com.example.app", "--version", "1.1.3", "--build", "55",
+                "--whats-new-file", "notes.json"]
+        self.assertFalse(asc._parser().parse_args(base).allow_overwrite_release_notes)
+        self.assertTrue(asc._parser().parse_args(base + ["--allow-overwrite-release-notes"])
+                        .allow_overwrite_release_notes)
 
     def test_partial_submission_retry_reuses_existing_exact_item(self):
         submission = {"type": "reviewSubmissions", "id": "s1", "attributes": {"state": "READY_FOR_REVIEW"}}

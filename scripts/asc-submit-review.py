@@ -3,8 +3,12 @@
 
 The planning path is read-only. Mutations are limited to the selected version,
 its build relationship, its release option, version-matched localized release
-notes when missing, and a review submission containing that version alone.
-Review contact information and existing non-empty notes are never overwritten.
+notes when missing (or, only with the explicit opt-in
+--allow-overwrite-release-notes, when they differ), and a review submission
+containing that version alone. Review contact information is never overwritten,
+and existing non-empty release notes are never overwritten unless that opt-in
+flag is given; every other existing metadata field (for example marketingUrl)
+still fails closed on mismatch.
 
 Opt-in replacement (--replace-existing-build OLD): before any mutation the
 script proves, against freshly fetched App Store Connect state, that this exact
@@ -511,7 +515,8 @@ def _version_localizations(client: AscClient, version_id: str) -> list[dict]:
 
 def _release_localization_updates(localizations: list[dict], version_string: str,
                                   whats_new: dict | None, marketing_url: str | None,
-                                  keyword_target_id: str | None = None) -> list[tuple[str, dict[str, str]]]:
+                                  keyword_target_id: str | None = None, *,
+                                  allow_overwrite_release_notes: bool = False) -> list[tuple[str, dict[str, str]]]:
     if not localizations:
         raise SubmissionError("BLOCKED_STORE_METADATA: no App Store version localization exists; complete the App Store product page")
     if not isinstance(whats_new, dict) or whats_new.get("version") != version_string or not isinstance(whats_new.get("localizations"), dict):
@@ -541,9 +546,9 @@ def _release_localization_updates(localizations: list[dict], version_string: str
         if not isinstance(note, str) or not note.strip():
             raise SubmissionError(f"BLOCKED_RELEASE_NOTES: provide non-empty release notes for locale {locale}")
         existing_note = str(localization_attrs.get("whatsNew") or "").strip()
-        if existing_note and existing_note != note.strip():
-            raise SubmissionError(f"BLOCKED_RELEASE_NOTES_MISMATCH: {locale} already has different release notes; refusing to overwrite")
-        if not existing_note:
+        if existing_note != note.strip():
+            if existing_note and not allow_overwrite_release_notes:
+                raise SubmissionError(f"BLOCKED_RELEASE_NOTES_MISMATCH: {locale} already has different release notes; refusing to overwrite")
             note_updates.append((localization_id, {"whatsNew": note.strip()}))
         if marketing_url is not None:
             existing_marketing_url = str(localization_attrs.get("marketingUrl") or "").strip()
@@ -660,12 +665,14 @@ def _write_editable_metadata(
     client: AscClient, app_id: str, version_id: str, version_string: str, build_number: str,
     requested: dict[str, str], locales: set[str], *, whats_new: dict | None,
     marketing_url: str | None, required_build_id: str, allowed_states: set[str], dry_run: bool = False,
+    allow_overwrite_release_notes: bool = False,
 ) -> dict:
     _require_editable_metadata_version(client, app_id, version_id, version_string, allowed_states)
     current = _version_localizations(client, version_id)
     targets = _metadata_targets(client, app_id, current, EDITABLE_VERSION_STATES, requested, locales)
     keyword_target_id = next((target["id"] for target, attrs in targets if "keywords" in attrs), None)
-    _release_localization_updates(current, version_string, whats_new, marketing_url, keyword_target_id)
+    _release_localization_updates(current, version_string, whats_new, marketing_url, keyword_target_id,
+                                  allow_overwrite_release_notes=allow_overwrite_release_notes)
 
     def revalidate_target() -> str:
         _require_version_build(client, version_id, required_build_id, error_code="BLOCKED_METADATA_RECOVERY")
@@ -699,7 +706,8 @@ def _cancel_review(client: AscClient, app_id: str, version: dict | None, version
                    build_number: str, requested: dict[str, str], locales: set[str], *,
                    whats_new: dict | None, marketing_url: str | None, dry_run: bool,
                    replace_confirm: str | None, sleep: Callable[[float], None],
-                   replace_max_polls: int, replace_poll_interval: float) -> dict:
+                   replace_max_polls: int, replace_poll_interval: float,
+                   allow_overwrite_release_notes: bool = False) -> dict:
     if not dry_run and replace_confirm != REPLACE_CONFIRMATION_PHRASE:
         raise SubmissionError(f"BLOCKED_CONFIRMATION: live cancellation requires {REPLACE_CONFIRMATION_PHRASE}")
     plan = _plan_replacement(client, app_id, version, version_string, None, build_number)
@@ -709,7 +717,8 @@ def _cancel_review(client: AscClient, app_id: str, version: dict | None, version
         client, app_id, before, EDITABLE_VERSION_STATES | CANCELABLE_SUBMISSION_STATES, requested, locales)
     keyword_target_id = next((target["id"] for target, attrs in targets if "keywords" in attrs), None)
     # Catch existing release-note and marketing URL conflicts before withdrawing a valid review.
-    _release_localization_updates(before, version_string, whats_new, marketing_url, keyword_target_id)
+    _release_localization_updates(before, version_string, whats_new, marketing_url, keyword_target_id,
+                                  allow_overwrite_release_notes=allow_overwrite_release_notes)
     if dry_run:
         print(_replacement_report("REPLACE_VERIFIED", plan, client.writes,
                                   confirmed=False, metadata_fields=sorted(requested)))
@@ -730,6 +739,7 @@ def _cancel_review(client: AscClient, app_id: str, version: dict | None, version
         client, app_id, version_id, version_string, build_number, requested, locales,
         whats_new=whats_new, marketing_url=marketing_url, required_build_id=canceled["old_build_id"],
         allowed_states=EDITABLE_VERSION_STATES,
+        allow_overwrite_release_notes=allow_overwrite_release_notes,
     )
 
 
@@ -754,7 +764,8 @@ def submit(client: AscClient, bundle_id: str, version_string: str, build_number:
            replace_poll_interval: float = REPLACE_POLL_INTERVAL_SECONDS,
            cancel_only: bool = False, metadata_only: bool = False, verify_metadata: bool = False,
            app_name: str | None = None, subtitle: str | None = None, keywords: str | None = None,
-           metadata_locale: str | None = None) -> dict:
+           metadata_locale: str | None = None,
+           allow_overwrite_release_notes: bool = False) -> dict:
     target_version = _version_tuple(version_string)
     if not re.fullmatch(r"[1-9][0-9]{0,9}", build_number):
         raise SubmissionError("BLOCKED_INPUT: build number must be 1 to 10 digits without leading zeroes")
@@ -793,12 +804,14 @@ def submit(client: AscClient, bundle_id: str, version_string: str, build_number:
             client, app_id, version["id"], version_string, build_number, requested, locales,
             whats_new=whats_new, marketing_url=marketing_url, dry_run=dry_run, required_build_id=old_build_id,
             allowed_states={"DEVELOPER_REJECTED"},
+            allow_overwrite_release_notes=allow_overwrite_release_notes,
         )
     if cancel_only:
         return _cancel_review(
             client, app_id, version, version_string, build_number, requested, locales,
             whats_new=whats_new, marketing_url=marketing_url, dry_run=dry_run, replace_confirm=replace_confirm,
             sleep=sleep, replace_max_polls=replace_max_polls, replace_poll_interval=replace_poll_interval,
+            allow_overwrite_release_notes=allow_overwrite_release_notes,
         )
     builds = _get_build(client, app_id, version_string, build_number)
     replace_plan: dict | None = None
@@ -880,7 +893,8 @@ def submit(client: AscClient, bundle_id: str, version_string: str, build_number:
         raise SubmissionError("BLOCKED_REVIEW_METADATA: fill required App Store Connect review fields: " + ", ".join(missing))
 
     metadata_updates = _release_localization_updates(
-        _version_localizations(client, version_id), version_string, whats_new, marketing_url)
+        _version_localizations(client, version_id), version_string, whats_new, marketing_url,
+        allow_overwrite_release_notes=allow_overwrite_release_notes)
 
     # Inspect editable submission contents before binding or changing release options.
     _review_submission(client, app_id, version_id, dry_run=True)
@@ -951,6 +965,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--whats-new-file", required=True, help="Version-bound JSON release notes by locale")
     parser.add_argument("--marketing-url", help="HTTPS marketing URL to set on each App Store localization")
     parser.add_argument("--dry-run", action="store_true", help="Read-only validation and plan")
+    parser.add_argument("--allow-overwrite-release-notes", action="store_true",
+                        help="Opt-in: overwrite existing localized release notes (whatsNew) when they differ from "
+                             "the version-bound notes. Without this flag a mismatch remains fail-closed. Other "
+                             "metadata such as marketingUrl is never overwritten.")
     parser.add_argument("--replace-existing-build",
                         help="Opt-in: old build number currently attached to the active review of this exact "
                              "version; its submission is verified, then canceled so the new build can be submitted")
@@ -990,7 +1008,8 @@ def main(argv: list[str] | None = None) -> int:
                         cancel_only=args.cancel_only, metadata_only=args.metadata_only,
                         verify_metadata=args.verify_metadata,
                         app_name=args.app_name, subtitle=args.subtitle, keywords=args.keywords,
-                        metadata_locale=args.metadata_locale)
+                        metadata_locale=args.metadata_locale,
+                        allow_overwrite_release_notes=args.allow_overwrite_release_notes)
         if args.dry_run:
             suffix = " METADATA=DEFERRED" if result.get("marker") == "DRY_RUN_PLAN_ONLY" else ""
             print(f"DRY_RUN=PASS{suffix}")
