@@ -1866,10 +1866,28 @@ class HomeWidgetService {
     return '${date.year}-$month-$day';
   }
 
+  // Last successfully written value per key, shared by every service instance
+  // that talks to the same platform. Most widget keys are unchanged between
+  // refreshes, and each write is a main-thread platform call, so skipping
+  // identical writes keeps refreshes fast without flooding the UI thread.
+  static final Expando<Map<String, Object?>> _writtenValues =
+      Expando<Map<String, Object?>>('HomeWidgetService.written');
+
   Future<bool> _saveValue(String key, Object? value) async {
+    final written = _writtenValues[_platform] ??= <String, Object?>{};
+    if (written.containsKey(key) && written[key] == value) {
+      return true;
+    }
     try {
-      return await _platform.saveWidgetData(key, value);
+      final ok = await _platform.saveWidgetData(key, value);
+      if (ok) {
+        written[key] = value;
+      } else {
+        written.remove(key);
+      }
+      return ok;
     } catch (_) {
+      written.remove(key);
       return false;
     }
   }

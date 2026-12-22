@@ -314,6 +314,32 @@ void main() {
     expect(platform.updatedWidgets, isEmpty);
   });
 
+  test('HomeWidgetService skips unchanged writes but still refreshes widgets',
+      () async {
+    final platform = _FakeHomeWidgetPlatform();
+    final service = HomeWidgetService(platform: platform);
+
+    Future<bool> update(String title) => service.updateNextEvent(
+          title: title,
+          eventId: 'event-1',
+          startAt: DateTime.parse('2026-05-01T09:00:00Z'),
+          widgetName: 'next_event_widget',
+        );
+
+    expect(await update('Same'), isTrue);
+    final firstWrites = platform.saveCalls;
+    final firstUpdates = platform.updatedWidgets.length;
+    expect(firstWrites, greaterThan(0));
+
+    expect(await update('Same'), isTrue);
+    expect(platform.saveCalls, firstWrites);
+    expect(platform.updatedWidgets.length, greaterThan(firstUpdates));
+
+    expect(await update('Changed'), isTrue);
+    expect(platform.saveCalls, firstWrites + 1);
+    expect(platform.savedValues['next_event_title'], 'Changed');
+  });
+
   test('HomeWidgetService clears optional fields to avoid stale widget data',
       () async {
     final platform = _FakeHomeWidgetPlatform();
@@ -1411,6 +1437,7 @@ class _FakeHomeWidgetPlatform extends HomeWidgetPlatform {
   final bool supported;
   final Map<String, Object?> savedValues = <String, Object?>{};
   final List<String> updatedWidgets = <String>[];
+  int saveCalls = 0;
   String? appGroupId;
 
   @override
@@ -1422,6 +1449,7 @@ class _FakeHomeWidgetPlatform extends HomeWidgetPlatform {
       return false;
     }
 
+    saveCalls++;
     savedValues[id] = data;
     return true;
   }
