@@ -1,0 +1,23 @@
+name: ASC one-off replace review build 212 with 213
+on:
+  workflow_dispatch:
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Replace submitted build 212 with 213
+        shell: bash
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/asc-submit-review.py --bundle-id com.fluxstudio.planflow --version 1.1.15 --build 213 --whats-new-file config/store/ios-release-notes.json --marketing-url https://fluxstudio.co.kr --replace-existing-build 212 --confirm-replace REPLACE_PLANFLOW_IOS_REVIEW
