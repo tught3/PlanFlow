@@ -1077,30 +1077,57 @@ class HomeWidgetService {
       );
       debugPrintStack(stackTrace: st, maxFrames: 8);
     }
-    final projectionWrites = <Future<bool>>[
-      _saveMonthData(month: month, days: monthDays),
-      _saveMonthCalendarData(monthCells),
-      _saveMonthCalendarData(previousMonthCells,
-          keyPrefix: 'month_offset_-1_cell'),
-      _saveMonthCalendarData(nextMonthCells, keyPrefix: 'month_offset_1_cell'),
-      _saveWeekData(weekDays),
-      _saveWeekData(previousWeekDays,
-          keyPrefix: 'week_offset_-1_day', titleKey: 'week_title_offset_-1'),
-      _saveWeekData(nextWeekDays,
-          keyPrefix: 'week_offset_1_day', titleKey: 'week_title_offset_1'),
-      _saveDayOffsetEvents(-1, yesterdayEvents),
-      _saveDayOffsetEvents(
-          0, todayUpcomingEvents.isEmpty ? todayEvents : todayUpcomingEvents),
-      _saveDayOffsetEvents(1, tomorrowEvents),
-      if (month != null)
-        _saveOptionalValue('month_title_offset_-1',
-            '${DateTime(month.year, month.month - 1).year}.${DateTime(month.year, month.month - 1).month.toString().padLeft(2, '0')}'),
-      if (month != null)
-        _saveOptionalValue('month_title_offset_1',
-            '${DateTime(month.year, month.month + 1).year}.${DateTime(month.year, month.month + 1).month.toString().padLeft(2, '0')}'),
-    ];
-    final projectionResults = await Future.wait(projectionWrites);
-    success = projectionResults.every((result) => result) && success;
+    success = await _saveMonthData(month: month, days: monthDays) && success;
+    success = await _saveMonthCalendarData(monthCells) && success;
+    success = await _saveMonthCalendarData(
+          previousMonthCells,
+          keyPrefix: 'month_offset_-1_cell',
+        ) &&
+        success;
+    success = await _saveMonthCalendarData(
+          nextMonthCells,
+          keyPrefix: 'month_offset_1_cell',
+        ) &&
+        success;
+    if (month != null) {
+      success = await _saveOptionalValue(
+            'month_title_offset_-1',
+            '${DateTime(month.year, month.month - 1).year}.'
+                '${DateTime(month.year, month.month - 1).month.toString().padLeft(2, '0')}',
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            'month_title_offset_1',
+            '${DateTime(month.year, month.month + 1).year}.'
+                '${DateTime(month.year, month.month + 1).month.toString().padLeft(2, '0')}',
+          ) &&
+          success;
+    }
+    success = await _saveWeekData(weekDays) && success;
+    success = await _saveWeekData(
+          previousWeekDays,
+          keyPrefix: 'week_offset_-1_day',
+          titleKey: 'week_title_offset_-1',
+        ) &&
+        success;
+    success = await _saveWeekData(
+          nextWeekDays,
+          keyPrefix: 'week_offset_1_day',
+          titleKey: 'week_title_offset_1',
+        ) &&
+        success;
+    // 일별 offset: -1(어제), 0(오늘), 1(내일)
+    success = await _saveDayOffsetEvents(
+          -1,
+          yesterdayEvents,
+        ) &&
+        success;
+    success = await _saveDayOffsetEvents(
+          0,
+          todayUpcomingEvents.isEmpty ? todayEvents : todayUpcomingEvents,
+        ) &&
+        success;
+    success = await _saveDayOffsetEvents(1, tomorrowEvents) && success;
 
     if (success) {
       success = await _saveValue(
@@ -1331,43 +1358,51 @@ class HomeWidgetService {
   }
 
   Future<bool> _saveTodayEvents(List<HomeWidgetListEventData> events) async {
-    final pending = <Future<bool>>[];
+    var success = true;
     final slots = events.take(6).toList(growable: false);
 
-    pending.add(_saveValue('today_event_count', slots.length));
+    success = await _saveValue('today_event_count', slots.length) && success;
 
     for (var index = 0; index < 6; index += 1) {
       final event = index < slots.length ? slots[index] : null;
       final slot = index + 1;
-      pending.add(_saveOptionalValue(
-        'event_list_${slot}_id',
-        event?.eventId,
-      ));
-      pending.add(_saveOptionalValue(
-        'event_list_${slot}_title',
-        event?.title,
-      ));
-      pending.add(_saveOptionalValue(
-        'event_list_${slot}_time',
-        event?.startAt?.toUtc().toIso8601String(),
-      ));
-      pending.add(_saveOptionalValue(
-        'event_list_${slot}_location',
-        event?.location,
-      ));
-      pending.add(_saveValue(
-        'event_list_${slot}_is_critical',
-        event?.isCritical ?? false,
-      ));
-      pending.add(_saveValue('event_list_${slot}_use_strong_alarm',
-          event?.useStrongAlarm ?? false));
-      pending.add(_saveValue(
-          'event_list_${slot}_is_recurring', event?.isRecurring ?? false));
-      pending.add(
-          _saveValue('event_list_${slot}_is_team', event?.isTeam ?? false));
+      success = await _saveOptionalValue(
+            'event_list_${slot}_id',
+            event?.eventId,
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            'event_list_${slot}_title',
+            event?.title,
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            'event_list_${slot}_time',
+            event?.startAt?.toUtc().toIso8601String(),
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            'event_list_${slot}_location',
+            event?.location,
+          ) &&
+          success;
+      success = await _saveValue(
+            'event_list_${slot}_is_critical',
+            event?.isCritical ?? false,
+          ) &&
+          success;
+      success = await _saveValue('event_list_${slot}_use_strong_alarm',
+              event?.useStrongAlarm ?? false) &&
+          success;
+      success = await _saveValue(
+              'event_list_${slot}_is_recurring', event?.isRecurring ?? false) &&
+          success;
+      success = await _saveValue(
+              'event_list_${slot}_is_team', event?.isTeam ?? false) &&
+          success;
     }
 
-    return (await Future.wait(pending)).every((value) => value);
+    return success;
   }
 
   Future<bool> _saveTodayScheduleData({
@@ -1375,8 +1410,8 @@ class HomeWidgetService {
     required List<HomeWidgetListEventData> todayUpcomingEvents,
     required List<HomeWidgetListEventData> tomorrowEvents,
   }) async {
-    final pending = <Future<bool>>[];
-    pending.add(_saveListEvent('last_past_event', lastPastEvent));
+    var success = true;
+    success = await _saveListEvent('last_past_event', lastPastEvent) && success;
     final todaySlots = todayUpcomingEvents
         .take(HomeWidgetSchedulePayloadBuilder.todayWidgetRowCapacity)
         .toList(growable: false);
@@ -1390,35 +1425,40 @@ class HomeWidgetService {
     final tomorrowSlots = tomorrowLimit <= 0
         ? const <HomeWidgetListEventData>[]
         : tomorrowEvents.take(tomorrowLimit).toList(growable: false);
-    pending.add(_saveValue('today_upcoming_count', todaySlots.length));
-    pending.add(_saveValue('tomorrow_event_count', tomorrowSlots.length));
+    success =
+        await _saveValue('today_upcoming_count', todaySlots.length) && success;
+    success = await _saveValue('tomorrow_event_count', tomorrowSlots.length) &&
+        success;
     for (var index = 0;
         index < HomeWidgetSchedulePayloadBuilder.todayWidgetRowCapacity;
         index += 1) {
-      pending.add(_saveListEvent(
-        'today_upcoming_${index + 1}',
-        index < todaySlots.length ? todaySlots[index] : null,
-      ));
+      success = await _saveListEvent(
+            'today_upcoming_${index + 1}',
+            index < todaySlots.length ? todaySlots[index] : null,
+          ) &&
+          success;
     }
     for (var index = 0; index < 2; index += 1) {
-      pending.add(_saveListEvent(
-        'tomorrow_event_${index + 1}',
-        index < tomorrowSlots.length ? tomorrowSlots[index] : null,
-      ));
+      success = await _saveListEvent(
+            'tomorrow_event_${index + 1}',
+            index < tomorrowSlots.length ? tomorrowSlots[index] : null,
+          ) &&
+          success;
     }
-    return (await Future.wait(pending)).every((value) => value);
+    return success;
   }
 
   Future<bool> _saveMonthData({
     required DateTime? month,
     required List<HomeWidgetMonthDayData> days,
   }) async {
-    final pending = <Future<bool>>[];
+    var success = true;
     final resolvedMonth = month ?? DateTime.now();
-    pending.add(_saveValue(
-      'month_title',
-      '${resolvedMonth.year}.${resolvedMonth.month.toString().padLeft(2, '0')}',
-    ));
+    success = await _saveValue(
+          'month_title',
+          '${resolvedMonth.year}.${resolvedMonth.month.toString().padLeft(2, '0')}',
+        ) &&
+        success;
 
     final summaries = <int, String>{};
     for (final day in days) {
@@ -1435,33 +1475,36 @@ class HomeWidgetService {
           break;
         }
       }
-      pending.add(_saveOptionalValue(
-        'month_day_${day}_summary',
-        summaries[day],
-      ));
-      pending.add(_saveOptionalValue(
-        'month_day_${day}_count',
-        sourceDay?.eventCount,
-      ));
-      pending.add(_saveValue(
-        'month_day_${day}_has_critical',
-        sourceDay?.hasCritical ?? false,
-      ));
+      success = await _saveOptionalValue(
+            'month_day_${day}_summary',
+            summaries[day],
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            'month_day_${day}_count',
+            sourceDay?.eventCount,
+          ) &&
+          success;
+      success = await _saveValue(
+            'month_day_${day}_has_critical',
+            sourceDay?.hasCritical ?? false,
+          ) &&
+          success;
     }
 
-    return (await Future.wait(pending)).every((value) => value);
+    return success;
   }
 
   Future<bool> _saveMonthCalendarData(
     List<HomeWidgetMonthCellData> cells, {
     String keyPrefix = 'month_cell',
   }) async {
-    final pending = <Future<bool>>[];
+    var success = true;
     final lastInMonthIndex = cells.lastIndexWhere((cell) => cell.inMonth);
     final rowCount = lastInMonthIndex < 0
         ? 6
         : ((lastInMonthIndex + 1 + 6) ~/ 7).clamp(1, 6);
-    pending.add(_saveValue('${keyPrefix}_row_count', rowCount));
+    success = await _saveValue('${keyPrefix}_row_count', rowCount) && success;
     // Keep a compact, schedule-free holiday map so the native fallback can
     // preserve the app's KASI-confirmed holiday rules even when a legacy month-cell
     // payload is incomplete. This is intentionally limited to date/name and
@@ -1479,48 +1522,59 @@ class HomeWidgetService {
         'isDayOff': cell.isDayOff,
       };
     }
-    pending.add(_saveValue(
-      '${keyPrefix}_holiday_calendar_json',
-      jsonEncode(holidayMap),
-    ));
+    success = await _saveValue(
+          '${keyPrefix}_holiday_calendar_json',
+          jsonEncode(holidayMap),
+        ) &&
+        success;
     final byCell = <int, HomeWidgetMonthCellData>{
       for (final cell in cells)
         if (cell.cellIndex >= 1 && cell.cellIndex <= 42) cell.cellIndex: cell,
     };
     for (var cellIndex = 1; cellIndex <= 42; cellIndex += 1) {
       final cell = byCell[cellIndex];
-      pending.add(_saveOptionalValue(
-        '${keyPrefix}_${cellIndex}_date',
-        cell?.date == null ? null : _localDateKey(planflowLocal(cell!.date!)),
-      ));
-      pending.add(_saveOptionalValue(
-        '${keyPrefix}_${cellIndex}_day',
-        cell?.day,
-      ));
-      pending.add(_saveValue(
-        '${keyPrefix}_${cellIndex}_in_month',
-        cell?.inMonth ?? false,
-      ));
-      pending.add(_saveValue(
-        '${keyPrefix}_${cellIndex}_overflow_count',
-        cell?.overflowCount ?? 0,
-      ));
-      pending.add(_saveOptionalValue(
-        '${keyPrefix}_${cellIndex}_overflow_preview_title',
-        cell?.overflowPreviewTitle,
-      ));
-      pending.add(_saveValue(
-        '${keyPrefix}_${cellIndex}_holiday_name',
-        cell?.holidayName ?? '',
-      ));
-      pending.add(_saveValue(
-        '${keyPrefix}_${cellIndex}_is_day_off',
-        cell?.isDayOff ?? false,
-      ));
-      pending.add(_saveValue(
-        '${keyPrefix}_${cellIndex}_leading_event_row_count',
-        cell?.leadingEventRowCount ?? 0,
-      ));
+      success = await _saveOptionalValue(
+            '${keyPrefix}_${cellIndex}_date',
+            cell?.date == null
+                ? null
+                : _localDateKey(planflowLocal(cell!.date!)),
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            '${keyPrefix}_${cellIndex}_day',
+            cell?.day,
+          ) &&
+          success;
+      success = await _saveValue(
+            '${keyPrefix}_${cellIndex}_in_month',
+            cell?.inMonth ?? false,
+          ) &&
+          success;
+      success = await _saveValue(
+            '${keyPrefix}_${cellIndex}_overflow_count',
+            cell?.overflowCount ?? 0,
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            '${keyPrefix}_${cellIndex}_overflow_preview_title',
+            cell?.overflowPreviewTitle,
+          ) &&
+          success;
+      success = await _saveValue(
+            '${keyPrefix}_${cellIndex}_holiday_name',
+            cell?.holidayName ?? '',
+          ) &&
+          success;
+      success = await _saveValue(
+            '${keyPrefix}_${cellIndex}_is_day_off',
+            cell?.isDayOff ?? false,
+          ) &&
+          success;
+      success = await _saveValue(
+            '${keyPrefix}_${cellIndex}_leading_event_row_count',
+            cell?.leadingEventRowCount ?? 0,
+          ) &&
+          success;
       final events = cell?.events
               .take(HomeWidgetSchedulePayloadBuilder.monthlyWidgetEventRows)
               .toList(growable: false) ??
@@ -1530,46 +1584,55 @@ class HomeWidgetService {
           eventIndex += 1) {
         final event = eventIndex < events.length ? events[eventIndex] : null;
         final eventSlot = eventIndex + 1;
-        pending.add(_saveOptionalValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_id',
-          event?.eventId,
-        ));
-        pending.add(_saveOptionalValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_title',
-          event?.title,
-        ));
-        pending.add(_saveOptionalValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_time',
-          event?.startAt?.toUtc().toIso8601String(),
-        ));
-        pending.add(_saveValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_is_critical',
-          event?.isCritical ?? false,
-        ));
-        pending.add(_saveValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_use_strong_alarm',
-          event?.useStrongAlarm ?? false,
-        ));
-        pending.add(_saveValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_is_recurring',
-          event?.isRecurring ?? false,
-        ));
-        pending.add(_saveValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_is_team',
-          event?.isTeam ?? false,
-        ));
+        success = await _saveOptionalValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_id',
+              event?.eventId,
+            ) &&
+            success;
+        success = await _saveOptionalValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_title',
+              event?.title,
+            ) &&
+            success;
+        success = await _saveOptionalValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_time',
+              event?.startAt?.toUtc().toIso8601String(),
+            ) &&
+            success;
+        success = await _saveValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_is_critical',
+              event?.isCritical ?? false,
+            ) &&
+            success;
+        success = await _saveValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_use_strong_alarm',
+              event?.useStrongAlarm ?? false,
+            ) &&
+            success;
+        success = await _saveValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_is_recurring',
+              event?.isRecurring ?? false,
+            ) &&
+            success;
+        success = await _saveValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_is_team',
+              event?.isTeam ?? false,
+            ) &&
+            success;
         // multi-day 연속 일정 pill 표시용
-        pending.add(_saveOptionalValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_segment',
-          event?.monthSegment,
-        ));
-        pending.add(_saveValue(
-          '${keyPrefix}_${cellIndex}_event_${eventSlot}_show_title',
-          event?.showTitleInMonth ?? true,
-        ));
+        success = await _saveOptionalValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_segment',
+              event?.monthSegment,
+            ) &&
+            success;
+        success = await _saveValue(
+              '${keyPrefix}_${cellIndex}_event_${eventSlot}_show_title',
+              event?.showTitleInMonth ?? true,
+            ) &&
+            success;
       }
     }
-    return (await Future.wait(pending)).every((value) => value);
+    return success;
   }
 
   Future<bool> _saveWeekData(
@@ -1577,7 +1640,7 @@ class HomeWidgetService {
     String keyPrefix = 'week_day',
     String? titleKey,
   }) async {
-    final pending = <Future<bool>>[];
+    var success = true;
     final slots = days.take(7).toList(growable: false);
 
     // 주 범위 타이틀 저장 (이전주/다음주)
@@ -1586,78 +1649,91 @@ class HomeWidgetService {
       final lastDay = slots.last.date;
       final title =
           '${firstDay.month}/${firstDay.day}~${lastDay.month}/${lastDay.day}';
-      pending.add(_saveOptionalValue(titleKey, title));
+      success = await _saveOptionalValue(titleKey, title) && success;
     }
 
     for (var index = 0; index < 7; index += 1) {
       final day = index < slots.length ? slots[index] : null;
       final slot = index + 1;
-      pending.add(_saveOptionalValue(
-        '${keyPrefix}_${slot}_date',
-        day?.date.toUtc().toIso8601String(),
-      ));
-      pending.add(_saveOptionalValue(
-        '${keyPrefix}_${slot}_summary',
-        day?.summary,
-      ));
-      pending.add(_saveOptionalValue(
-        '${keyPrefix}_${slot}_count',
-        day?.eventCount ?? day?.events.length,
-      ));
-      pending.add(_saveValue(
-        '${keyPrefix}_${slot}_has_critical',
-        day?.hasCritical ??
-            day?.events.any((event) => event.isCritical) ??
-            false,
-      ));
-      pending.add(_saveOptionalValue(
-        '${keyPrefix}_${slot}_overflow_preview_title',
-        day?.overflowPreviewTitle,
-      ));
+      success = await _saveOptionalValue(
+            '${keyPrefix}_${slot}_date',
+            day?.date.toUtc().toIso8601String(),
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            '${keyPrefix}_${slot}_summary',
+            day?.summary,
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            '${keyPrefix}_${slot}_count',
+            day?.eventCount ?? day?.events.length,
+          ) &&
+          success;
+      success = await _saveValue(
+            '${keyPrefix}_${slot}_has_critical',
+            day?.hasCritical ??
+                day?.events.any((event) => event.isCritical) ??
+                false,
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            '${keyPrefix}_${slot}_overflow_preview_title',
+            day?.overflowPreviewTitle,
+          ) &&
+          success;
 
       final events = day?.events
               .take(HomeWidgetSchedulePayloadBuilder.weeklyWidgetEventRows)
               .toList(growable: false) ??
           const <HomeWidgetListEventData>[];
       final eventCount = day?.eventCount ?? day?.events.length ?? 0;
-      pending.add(_saveValue(
-        '${keyPrefix}_${slot}_overflow_count',
-        eventCount > events.length ? eventCount - events.length : 0,
-      ));
+      success = await _saveValue(
+            '${keyPrefix}_${slot}_overflow_count',
+            eventCount > events.length ? eventCount - events.length : 0,
+          ) &&
+          success;
       for (var eventIndex = 0;
           eventIndex < HomeWidgetSchedulePayloadBuilder.weeklyWidgetEventRows;
           eventIndex += 1) {
         final event = eventIndex < events.length ? events[eventIndex] : null;
         final eventSlot = eventIndex + 1;
-        pending.add(_saveOptionalValue(
-          '${keyPrefix}_${slot}_event_${eventSlot}_id',
-          event?.eventId,
-        ));
-        pending.add(_saveOptionalValue(
-          '${keyPrefix}_${slot}_event_${eventSlot}_title',
-          event?.title,
-        ));
-        pending.add(_saveOptionalValue(
-          '${keyPrefix}_${slot}_event_${eventSlot}_time',
-          event?.startAt?.toUtc().toIso8601String(),
-        ));
-        pending.add(_saveValue(
-          '${keyPrefix}_${slot}_event_${eventSlot}_is_critical',
-          event?.isCritical ?? false,
-        ));
-        pending.add(_saveValue(
-            '${keyPrefix}_${slot}_event_${eventSlot}_use_strong_alarm',
-            event?.useStrongAlarm ?? false));
-        pending.add(_saveValue(
-            '${keyPrefix}_${slot}_event_${eventSlot}_is_recurring',
-            event?.isRecurring ?? false));
-        pending.add(_saveValue(
-            '${keyPrefix}_${slot}_event_${eventSlot}_is_team',
-            event?.isTeam ?? false));
+        success = await _saveOptionalValue(
+              '${keyPrefix}_${slot}_event_${eventSlot}_id',
+              event?.eventId,
+            ) &&
+            success;
+        success = await _saveOptionalValue(
+              '${keyPrefix}_${slot}_event_${eventSlot}_title',
+              event?.title,
+            ) &&
+            success;
+        success = await _saveOptionalValue(
+              '${keyPrefix}_${slot}_event_${eventSlot}_time',
+              event?.startAt?.toUtc().toIso8601String(),
+            ) &&
+            success;
+        success = await _saveValue(
+              '${keyPrefix}_${slot}_event_${eventSlot}_is_critical',
+              event?.isCritical ?? false,
+            ) &&
+            success;
+        success = await _saveValue(
+                '${keyPrefix}_${slot}_event_${eventSlot}_use_strong_alarm',
+                event?.useStrongAlarm ?? false) &&
+            success;
+        success = await _saveValue(
+                '${keyPrefix}_${slot}_event_${eventSlot}_is_recurring',
+                event?.isRecurring ?? false) &&
+            success;
+        success = await _saveValue(
+                '${keyPrefix}_${slot}_event_${eventSlot}_is_team',
+                event?.isTeam ?? false) &&
+            success;
       }
     }
 
-    return (await Future.wait(pending)).every((value) => value);
+    return success;
   }
 
   /// 일별 offset 이벤트 저장 (-1: 어제, 0: 오늘, 1: 내일)
@@ -1665,45 +1741,55 @@ class HomeWidgetService {
     int offset,
     List<HomeWidgetListEventData> events,
   ) async {
-    final pending = <Future<bool>>[];
+    var success = true;
     // 세로 주간 위젯 최대 표시 슬롯(5) + overflow 처리
     const maxVisible = 5;
     final slots = events.take(maxVisible).toList(growable: false);
     for (var index = 0; index < maxVisible; index += 1) {
       final event = index < slots.length ? slots[index] : null;
       final slot = index + 1;
-      pending.add(_saveOptionalValue(
-        'day_offset_${offset}_event_${slot}_id',
-        event?.eventId,
-      ));
-      pending.add(_saveOptionalValue(
-        'day_offset_${offset}_event_${slot}_title',
-        event?.title,
-      ));
-      pending.add(_saveOptionalValue(
-        'day_offset_${offset}_event_${slot}_time',
-        event?.startAt?.toUtc().toIso8601String(),
-      ));
-      pending.add(_saveValue(
-        'day_offset_${offset}_event_${slot}_is_critical',
-        event?.isCritical ?? false,
-      ));
-      pending.add(_saveValue(
-          'day_offset_${offset}_event_${slot}_use_strong_alarm',
-          event?.useStrongAlarm ?? false));
-      pending.add(_saveValue('day_offset_${offset}_event_${slot}_is_recurring',
-          event?.isRecurring ?? false));
-      pending.add(_saveValue('day_offset_${offset}_event_${slot}_is_team',
-          event?.isTeam ?? false));
+      success = await _saveOptionalValue(
+            'day_offset_${offset}_event_${slot}_id',
+            event?.eventId,
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            'day_offset_${offset}_event_${slot}_title',
+            event?.title,
+          ) &&
+          success;
+      success = await _saveOptionalValue(
+            'day_offset_${offset}_event_${slot}_time',
+            event?.startAt?.toUtc().toIso8601String(),
+          ) &&
+          success;
+      success = await _saveValue(
+            'day_offset_${offset}_event_${slot}_is_critical',
+            event?.isCritical ?? false,
+          ) &&
+          success;
+      success = await _saveValue(
+              'day_offset_${offset}_event_${slot}_use_strong_alarm',
+              event?.useStrongAlarm ?? false) &&
+          success;
+      success = await _saveValue(
+              'day_offset_${offset}_event_${slot}_is_recurring',
+              event?.isRecurring ?? false) &&
+          success;
+      success = await _saveValue('day_offset_${offset}_event_${slot}_is_team',
+              event?.isTeam ?? false) &&
+          success;
     }
     // 총 개수 및 overflow 미리보기 제목 저장
-    pending.add(_saveValue('day_offset_${offset}_count', events.length));
+    success = await _saveValue('day_offset_${offset}_count', events.length) &&
+        success;
     final overflowTitle = events.skip(maxVisible).firstOrNull?.title.trim();
-    pending.add(_saveOptionalValue(
-      'day_offset_${offset}_overflow_preview_title',
-      overflowTitle == null || overflowTitle.isEmpty ? null : overflowTitle,
-    ));
-    return (await Future.wait(pending)).every((value) => value);
+    success = await _saveOptionalValue(
+          'day_offset_${offset}_overflow_preview_title',
+          overflowTitle == null || overflowTitle.isEmpty ? null : overflowTitle,
+        ) &&
+        success;
+    return success;
   }
 
   Future<bool> _refreshWidgets({
