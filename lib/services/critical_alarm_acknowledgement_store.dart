@@ -108,7 +108,10 @@ class SharedPreferencesCriticalAlarmAcknowledgementStore
     if (!await prefs.setString(acknowledgedKey, _normalize(startAt))) {
       throw StateError('Critical acknowledgement write failed');
     }
-    final cutoff = DateTime.now().subtract(const Duration(days: 30));
+    // Retention is relative to the acknowledged occurrence, not the wall
+    // clock, so pruning stays deterministic and never drops a sibling
+    // occurrence that is recent relative to this one.
+    final cutoff = startAt.subtract(const Duration(days: 30));
     for (final key in prefs.getKeys()) {
       // A confirmation can come from a notification retained by the OS.
       if (key != acknowledgedKey &&
