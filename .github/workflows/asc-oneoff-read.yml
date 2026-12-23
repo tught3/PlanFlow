@@ -1,0 +1,37 @@
+name: ASC one-off read 1.1.16 notes
+on:
+  workflow_dispatch:
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Read version state and release notes (GET only)
+        shell: bash
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import argparse, importlib.util, json
+          spec = importlib.util.spec_from_file_location("sub", "scripts/asc-submit-review.py")
+          m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+          h = m._load_helpers()
+          kid, iss, key = h.resolve_credentials(argparse.Namespace(key_id=None, issuer_id=None, private_key_path=None, private_key_base64=None))
+          c = m.AscClient(h.make_token(key, kid, iss))
+          app = c.request("GET", "/apps?filter[bundleId]=com.fluxstudio.planflow")["data"][0]["id"]
+          for v in c.request("GET", f"/apps/{app}/appStoreVersions?limit=3")["data"]:
+              a = v["attributes"]
+              print("VERSION", a.get("versionString"), a.get("appStoreState"), a.get("createdDate"))
+              if a.get("versionString") == "1.1.16":
+                  for l in c.request("GET", f"/appStoreVersions/{v['id']}/appStoreVersionLocalizations")["data"]:
+                      print("NOTES", l["attributes"]["locale"], json.dumps(l["attributes"].get("whatsNew"), ensure_ascii=False))
+          PY
