@@ -1,0 +1,23 @@
+name: ASC one-off submit 1.1.16 (214)
+on:
+  workflow_dispatch:
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Submit build 214, replacing the auto-copied 1.1.15 notes
+        shell: bash
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/asc-submit-review.py --bundle-id com.fluxstudio.planflow --version 1.1.16 --build 214 --whats-new-file config/store/ios-release-notes.json --marketing-url https://fluxstudio.co.kr --allow-overwrite-release-notes
