@@ -53,6 +53,12 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
   String? _message;
   bool _isError = false;
 
+  // 비밀번호 재설정 메일 재발송 간격. 같은 화면 세션에서는 이메일을 바꿔도
+  // 쿨다운을 유지해 메일 연타 발송을 막는다.
+  static const Duration _passwordResetCooldown = Duration(seconds: 60);
+  Timer? _resetCooldownTimer;
+  int _resetCooldownSeconds = 0;
+
   @override
   void initState() {
     super.initState();
@@ -66,6 +72,8 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _resetCooldownTimer?.cancel();
+    _resetCooldownTimer = null;
     WidgetsBinding.instance.removeObserver(this);
     authProvider.removeListener(_onAuthProviderChanged);
     OAuthCallbackHandler.latestUserMessage.removeListener(_handleOAuthMessage);
@@ -127,8 +135,38 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
     }
   }
 
+  bool get _isResetCooldownActive => _resetCooldownSeconds > 0;
+
+  void _startResetCooldown() {
+    _resetCooldownTimer?.cancel();
+    _resetCooldownTimer = null;
+    setState(() {
+      _resetCooldownSeconds = _passwordResetCooldown.inSeconds;
+    });
+    _resetCooldownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (_resetCooldownSeconds <= 1) {
+        timer.cancel();
+        _resetCooldownTimer = null;
+        setState(() {
+          _resetCooldownSeconds = 0;
+        });
+        return;
+      }
+      setState(() {
+        _resetCooldownSeconds -= 1;
+      });
+    });
+  }
+
   Future<void> _submit() async {
     final l10n = appL10n(context);
+    if (_mode == _AuthMode.reset && _isResetCooldownActive) {
+      return;
+    }
     final authService = _authService;
     FocusScope.of(context).unfocus();
     if (!AppEnv.isSupabaseReady || authService == null) {
@@ -186,6 +224,9 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
         }
       } else {
         await authService.sendPasswordResetEmail(_emailController.text);
+        if (mounted) {
+          _startResetCooldown();
+        }
         _setMessage(
           l10n.passwordResetSent,
           isError: false,
@@ -508,6 +549,7 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
               _EmailLoginCard(
                 mode: _mode,
                 isLoading: _isLoading,
+                resetCooldownSeconds: _resetCooldownSeconds,
                 emailController: _emailController,
                 passwordController: _passwordController,
                 confirmPasswordController: _confirmPasswordController,
@@ -542,6 +584,7 @@ class _EmailLoginCard extends StatelessWidget {
   const _EmailLoginCard({
     required this.mode,
     required this.isLoading,
+    required this.resetCooldownSeconds,
     required this.emailController,
     required this.passwordController,
     required this.confirmPasswordController,
@@ -556,6 +599,7 @@ class _EmailLoginCard extends StatelessWidget {
 
   final _AuthMode mode;
   final bool isLoading;
+  final int resetCooldownSeconds;
   final TextEditingController emailController;
   final TextEditingController passwordController;
   final TextEditingController confirmPasswordController;
@@ -579,6 +623,8 @@ class _EmailLoginCard extends StatelessWidget {
       _AuthMode.signUp => appL10n(context).signUpWithEmail,
       _AuthMode.reset => appL10n(context).sendPasswordReset,
     };
+    final resetCooldownActive =
+        mode == _AuthMode.reset && resetCooldownSeconds > 0;
 
     return Card(
       color: PlanFlowColors.surface,
@@ -700,19 +746,34 @@ class _EmailLoginCard extends StatelessWidget {
             ],
             const SizedBox(height: 14),
             FilledButton.icon(
-              onPressed: isLoading ? null : onSubmit,
+              key: const ValueKey('auth-submit-button'),
+              onPressed: isLoading || resetCooldownActive ? null : onSubmit,
               icon: isLoading
                   ? const SizedBox.square(
                       dimension: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : Icon(
-                      mode == _AuthMode.reset
-                          ? Icons.mark_email_read_outlined
-                          : Icons.lock_open_outlined,
+                      resetCooldownActive
+                          ? Icons.timer_outlined
+                          : mode == _AuthMode.reset
+                              ? Icons.mark_email_read_outlined
+                              : Icons.lock_open_outlined,
                     ),
               label: Text(buttonLabel),
             ),
+            if (resetCooldownActive) ...[
+              const SizedBox(height: 6),
+              Text(
+                appL10n(context).passwordResetCooldown(resetCooldownSeconds),
+                key: const ValueKey('password-reset-cooldown'),
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: PlanFlowColors.primaryMid,
+                      fontWeight: FontWeight.w600,
+                    ),
+              ),
+            ],
             const SizedBox(height: 6),
             TextButton(
               onPressed: isLoading
