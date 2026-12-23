@@ -138,7 +138,7 @@ void main() {
     expect(find.text('네이버로 계속하기'), findsOneWidget);
   });
 
-   testWidgets(
+  testWidgets(
       'returning from a dismissed provider chooser releases login and allows another provider',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(420, 1200));
@@ -171,7 +171,7 @@ void main() {
     await tester.pump();
     expect(OAuthCallbackHandler.pendingLoginMethod, 'kakao');
     expect(find.byKey(const ValueKey('cancel-social-login')), findsOneWidget);
-   });
+  });
 
   testWidgets('LoginScreen surfaces Supabase init failures', (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 1200));
@@ -264,6 +264,135 @@ void main() {
     expect(tester.getBottomLeft(messageBox).dy, lessThan(1200));
     expect(find.text('비밀번호를 잊으셨나요?'), findsOneWidget);
   });
+
+  testWidgets(
+      'password reset send applies a 60-second cooldown that survives email changes and releases after expiry',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final authService = _FakeAuthService();
+    AppEnv.markSupabaseInitialized();
+    await tester.pumpWidget(
+      MaterialApp(home: LoginScreen(authService: authService)),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('비밀번호를 잊으셨나요?'));
+    await tester.pumpAndSettle();
+
+    final submitButton = find.byKey(const ValueKey('auth-submit-button'));
+    await tester.enterText(find.byType(EditableText), 'user@example.com');
+    await tester.ensureVisible(submitButton);
+    await tester.tap(submitButton);
+    await tester.pumpAndSettle();
+
+    expect(authService.passwordResetEmails, ['user@example.com']);
+    expect(
+      find.text('비밀번호 재설정 메일을 보냈습니다. 메일함을 확인해 주세요.'),
+      findsOneWidget,
+    );
+    expect(find.text('60초 후 다시 보낼 수 있어요'), findsOneWidget);
+    expect(tester.widget<FilledButton>(submitButton).onPressed, isNull);
+
+    // 이메일을 바꿔도 같은 화면 세션의 60초 쿨다운이 유지된다.
+    await tester.enterText(find.byType(EditableText), 'other@example.com');
+    await tester.pump();
+    await tester.tap(submitButton, warnIfMissed: false);
+    await tester.pump();
+    expect(authService.passwordResetEmails, ['user@example.com']);
+    expect(find.text('60초 후 다시 보낼 수 있어요'), findsOneWidget);
+
+    // 키보드 제출로도 쿨다운을 우회할 수 없다.
+    await tester.testTextInput.receiveAction(TextInputAction.next);
+    await tester.pump();
+    expect(authService.passwordResetEmails, ['user@example.com']);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('59초 후 다시 보낼 수 있어요'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 59));
+    expect(find.byKey(const ValueKey('password-reset-cooldown')), findsNothing);
+    expect(tester.widget<FilledButton>(submitButton).onPressed, isNotNull);
+
+    await tester.tap(submitButton);
+    await tester.pumpAndSettle();
+    expect(
+      authService.passwordResetEmails,
+      ['user@example.com', 'other@example.com'],
+    );
+    expect(find.text('60초 후 다시 보낼 수 있어요'), findsOneWidget);
+  });
+
+  testWidgets(
+      'password reset cooldown keeps counting across mode switches without resetting',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final authService = _FakeAuthService();
+    AppEnv.markSupabaseInitialized();
+    await tester.pumpWidget(
+      MaterialApp(home: LoginScreen(authService: authService)),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('비밀번호를 잊으셨나요?'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'user@example.com');
+    final submitButton = find.byKey(const ValueKey('auth-submit-button'));
+    await tester.ensureVisible(submitButton);
+    await tester.tap(submitButton);
+    await tester.pumpAndSettle();
+    expect(find.text('60초 후 다시 보낼 수 있어요'), findsOneWidget);
+
+    await tester
+        .tap(find.byKey(const ValueKey('password-reset-back-to-login')));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 30));
+
+    await tester.tap(find.text('비밀번호를 잊으셨나요?'));
+    await tester.pumpAndSettle();
+    expect(find.text('30초 후 다시 보낼 수 있어요'), findsOneWidget);
+    expect(
+      tester.widget<FilledButton>(submitButton).onPressed,
+      isNull,
+    );
+
+    await tester.pump(const Duration(seconds: 30));
+    expect(find.byKey(const ValueKey('password-reset-cooldown')), findsNothing);
+    expect(tester.widget<FilledButton>(submitButton).onPressed, isNotNull);
+  });
+
+  testWidgets(
+      'LoginScreen cancels the password reset cooldown timer on dispose',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(420, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final authService = _FakeAuthService();
+    AppEnv.markSupabaseInitialized();
+    await tester.pumpWidget(
+      MaterialApp(home: LoginScreen(authService: authService)),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('비밀번호를 잊으셨나요?'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'user@example.com');
+    final submitButton = find.byKey(const ValueKey('auth-submit-button'));
+    await tester.ensureVisible(submitButton);
+    await tester.tap(submitButton);
+    await tester.pumpAndSettle();
+    expect(find.text('60초 후 다시 보낼 수 있어요'), findsOneWidget);
+
+    // 화면을 내리면 타이머가 정리되어 남은 시간 동안 콜백이 돌지 않는다.
+    await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+    await tester.pump(const Duration(seconds: 60));
+
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('password-reset-cooldown')), findsNothing);
+  });
 }
 
 class _FakeAuthService extends AuthService {
@@ -280,6 +409,12 @@ class _FakeAuthService extends AuthService {
         );
 
   var signUpCallCount = 0;
+  final List<String> passwordResetEmails = <String>[];
+
+  @override
+  Future<void> sendPasswordResetEmail(String email) async {
+    passwordResetEmails.add(email);
+  }
 
   @override
   Future<AuthResponse> signUpWithEmail({

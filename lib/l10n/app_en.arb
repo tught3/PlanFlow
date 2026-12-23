@@ -34,6 +34,7 @@
   "signUpEmailSent": "We sent a verification email. If this email is already registered, a new email may not arrive. Please log in with the existing account or use password reset.",
   "signUpSessionFailed": "Could not verify the sign-up session. Please try logging in again.",
   "passwordResetSent": "We sent a password reset email. Please check your inbox.",
+  "passwordResetCooldown": "You can send again in {seconds}s",
   "oauthLaunchFailed": "Could not open the login window. Please check your browser settings.",
   "authInvalidCredentials": "Email or password is incorrect.",
   "authEmailNotConfirmed": "Email verification is not complete yet. Please check your inbox.",

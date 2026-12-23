@@ -120,6 +120,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'We sent a password reset email. Please check your inbox.';
 
   @override
+  String passwordResetCooldown(int seconds) {
+    return 'You can send again in ${seconds}s';
+  }
+
+  @override
   String get oauthLaunchFailed =>
       'Could not open the login window. Please check your browser settings.';
 

@@ -113,6 +113,11 @@ class AppLocalizationsKo extends AppLocalizations {
   String get passwordResetSent => '비밀번호 재설정 메일을 보냈습니다. 메일함을 확인해 주세요.';
 
   @override
+  String passwordResetCooldown(int seconds) {
+    return '$seconds초 후 다시 보낼 수 있어요';
+  }
+
+  @override
   String get oauthLaunchFailed => '로그인 창을 열지 못했습니다. 브라우저 설정을 확인해 주세요.';
 
   @override

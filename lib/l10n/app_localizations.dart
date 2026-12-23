@@ -302,6 +302,12 @@ abstract class AppLocalizations {
   /// **'비밀번호 재설정 메일을 보냈습니다. 메일함을 확인해 주세요.'**
   String get passwordResetSent;
 
+  /// No description provided for @passwordResetCooldown.
+  ///
+  /// In ko, this message translates to:
+  /// **'{seconds}초 후 다시 보낼 수 있어요'**
+  String passwordResetCooldown(int seconds);
+
   /// No description provided for @oauthLaunchFailed.
   ///
   /// In ko, this message translates to:
