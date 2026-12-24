@@ -408,6 +408,7 @@ void main() {
       travelTimeBufferService: travel,
       notificationService: notifications,
       preflightScheduler: preflight.call,
+      preflightCanceller: (id) async => true,
       now: () => now,
     );
 
@@ -445,6 +446,23 @@ void main() {
     await service.refreshUpcoming(userId: event.userId);
     expect(notifications.departureNotifyAts.last,
         DateTime(day.year, day.month, day.day, 23, 40));
+
+    // An edit that leaves the route unchanged cancels both alarm slots before
+    // rescheduling, just like ManualEventSideEffectService.syncAfterSave.
+    now = DateTime(day.year, day.month, day.day, 21, 45);
+    final id = notifications.departureIds.last;
+    await service.clearAcknowledgement(event.id);
+    expect(notifications.pendingIds, isNot(contains(id)));
+    final checksBeforeSave = preflight.preflightTimes.length;
+    final saved =
+        await service.scheduleForEvent(event, rescheduleMonitor: false);
+    expect(saved.notifyAt, checked.notifyAt);
+    expect(notifications.pendingIds, contains(id));
+    final slot =
+        await notifications.pendingDepartureSlot('${event.id}:departure');
+    expect(slot?.notifyAt, checked.notifyAt!.toUtc());
+    expect(preflight.preflightTimes.skip(checksBeforeSave),
+        [DateTime(day.year, day.month, day.day, 22, 40)]);
 
     now = DateTime(day.year, day.month, day.day, 22, 40);
     travel.routeEstimate = const TravelTimeBufferEstimate(
@@ -540,7 +558,7 @@ void main() {
     expect(notifications.criticalBodies.last, contains('현재 위치를 확인하지 못한 예상 시간'));
   });
 
-  test('arrival cancellation persists across refresh only with accurate fix',
+  test('arrival suppresses the alert but rechecks until departure is needed',
       () async {
     AppEnv.markSupabaseInitialized();
     final day = DateTime(DateTime.now().year + 1, 5, 8);
@@ -556,6 +574,9 @@ void main() {
     );
     final notifications = _FakeNotificationService();
     final preflight = _FakeDeparturePreflightScheduler();
+    final cancelledPreflights = <int>[];
+    GeoPoint? freshOrigin =
+        const GeoPoint(latitude: 36.327, longitude: 127.427);
     final travel = _FakeTravelTimeBufferService(
       routeEstimate: const TravelTimeBufferEstimate(
         buffer: Duration(minutes: 90),
@@ -567,13 +588,15 @@ void main() {
       eventRepository: _FakeEventRepository(events: [event]),
       currentLocationProvider: () async =>
           const GeoPoint(latitude: 37.5, longitude: 127),
-      freshCurrentLocationProvider: () async =>
-          const GeoPoint(latitude: 36.327, longitude: 127.427),
+      freshCurrentLocationProvider: () async => freshOrigin,
       freshLocationAccuracyProvider: () => 20,
       travelTimeBufferService: travel,
       notificationService: notifications,
       preflightScheduler: preflight.call,
-      preflightCanceller: (id) async => true,
+      preflightCanceller: (id) async {
+        cancelledPreflights.add(id);
+        return true;
+      },
       now: () => now,
     );
     final booked = await service.scheduleForEvent(
@@ -589,8 +612,32 @@ void main() {
 
     expect(result.skippedReason, 'already_at_destination');
     expect(notifications.cancelledNotificationIds, hasLength(1));
+    expect(cancelledPreflights, isEmpty);
+    expect(preflight.preflightTimes.last,
+        DateTime(day.year, day.month, day.day, 10));
     await service.refreshUpcoming(userId: event.userId);
     expect(notifications.departureNotifyAts, [booked.notifyAt]);
+
+    now = preflight.preflightTimes.last;
+    freshOrigin = null;
+    await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+    expect(notifications.pendingIds, isEmpty);
+    expect(cancelledPreflights, isEmpty);
+    expect(preflight.preflightTimes.last.isAfter(now), isTrue);
+
+    now = preflight.preflightTimes.last;
+    freshOrigin = const GeoPoint(latitude: 37.5, longitude: 127);
+    final restored = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+    expect(restored.notifyAt, now.add(const Duration(seconds: 3)));
+    expect(notifications.pendingIds, {notifications.departureIds.last});
   });
 
   test('poor fresh accuracy does not cancel departure near destination',
