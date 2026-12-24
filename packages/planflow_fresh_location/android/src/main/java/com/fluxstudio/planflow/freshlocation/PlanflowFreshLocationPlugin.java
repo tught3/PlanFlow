@@ -159,6 +159,7 @@ public final class PlanflowFreshLocationPlugin implements FlutterPlugin, MethodC
                     || !provider.equals(location.getProvider())) { finish(null); return; }
             Map<String, Object> fix = new HashMap<>();
             fix.put("latitude", lat); fix.put("longitude", lng);
+            fix.put("accuracyMeters", location.hasAccuracy() ? location.getAccuracy() : null);
             fix.put("source", "current_request"); fix.put("isFresh", true);
             fix.put("timestampMillis", location.getTime());
             fix.put("requestAgeMillis", requestAge); fix.put("fixAgeMillis", fixAge);

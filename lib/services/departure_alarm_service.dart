@@ -112,6 +112,7 @@ class DepartureAlarmService {
     AppPermissionService? permissionService,
     Future<GeoPoint?> Function()? currentLocationProvider,
     Future<GeoPoint?> Function()? freshCurrentLocationProvider,
+    double? Function()? freshLocationAccuracyProvider,
     TravelTimeBufferService? travelTimeBufferService,
     NotificationService? notificationService,
     EventRepository? eventRepository,
@@ -125,6 +126,7 @@ class DepartureAlarmService {
   })  : _permissionService = permissionService,
         _currentLocationProvider = currentLocationProvider,
         _freshCurrentLocationProvider = freshCurrentLocationProvider,
+        _freshLocationAccuracyProvider = freshLocationAccuracyProvider,
         _travelTimeBufferService = travelTimeBufferService,
         _notificationService = notificationService,
         _eventRepository = eventRepository,
@@ -188,11 +190,15 @@ class DepartureAlarmService {
   static const String cachedOriginLngKey = 'departure_alarm:cached_origin_lng';
   static const String cachedOriginAtKey = 'departure_alarm:cached_origin_at';
   static const String _freshRouteKeyPrefix = 'departure_alarm:fresh_route:';
+  static const String _freshNotifyKeyPrefix =
+      'departure_alarm:fresh_notify_at:';
+  static const String _arrivedKeyPrefix = 'departure_alarm:arrived:';
   static const String _lastTravelPrefix = 'departure_alarm:travel_minutes:';
 
   final AppPermissionService? _permissionService;
   final Future<GeoPoint?> Function()? _currentLocationProvider;
   final Future<GeoPoint?> Function()? _freshCurrentLocationProvider;
+  final double? Function()? _freshLocationAccuracyProvider;
   final TravelTimeBufferService? _travelTimeBufferService;
   final NotificationService? _notificationService;
   final EventRepository? _eventRepository;
@@ -360,15 +366,46 @@ class DepartureAlarmService {
         ),
       );
     }
+    final routePreferences = await SharedPreferences.getInstance();
+    final signature = _freshRouteSignature(event);
+    if (routePreferences.getString(_arrivedKey(event)) == signature &&
+        !freshLocation) {
+      return _recordAndReturnScheduleResult(
+        event,
+        const DepartureAlarmScheduleResult.skipped('already_at_destination'),
+      );
+    }
+    final preserved = DateTime.tryParse(
+      routePreferences.getString(_freshNotifyKey(event)) ?? '',
+    );
+    if (routePreferences.getString(_freshRouteKey(event)) == signature &&
+        preserved != null &&
+        !freshLocation) {
+      return _recordAndReturnScheduleResult(
+        event,
+        DepartureAlarmScheduleResult.scheduled(
+          notifyAt: preserved,
+          travelMinutes: (await SharedPreferences.getInstance())
+                  .getInt(_lastTravelKey(event)) ??
+              0,
+        ),
+      );
+    }
     final departureKey = isRecurringAlarmEvent(event)
         ? eventAlarmKey(event, 'departure')
         : event.id;
 
+    double? freshAccuracyMeters;
     final origin = freshLocation
-        ? await _resolveFreshPreflightLocation()
+        ? await _resolveFreshPreflightLocation(
+            onAccuracy: (accuracy) => freshAccuracyMeters = accuracy,
+          )
         : await _resolveOriginLocation(cacheOnly: cacheOnlyLocation);
+    final accuracy = freshAccuracyMeters;
     if (freshLocation &&
         origin != null &&
+        accuracy != null &&
+        accuracy <= 150 &&
         _distanceMeters(
               origin: origin,
               latitude: destinationLat,
@@ -380,8 +417,22 @@ class DepartureAlarmService {
         dateSuffix:
             isRecurringAlarmEvent(event) ? eventAlarmDateSuffix(startAt) : null,
       );
+      final preferences = await SharedPreferences.getInstance();
+      await preferences.setString(
+        _arrivedKey(event),
+        _freshRouteSignature(event),
+      );
       return const DepartureAlarmScheduleResult.skipped(
           'already_at_destination');
+    }
+    if (freshLocation && origin != null) {
+      await _cacheLastOrigin(origin);
+    }
+    if (await _isDepartureAcknowledged(event)) {
+      return _recordAndReturnScheduleResult(
+        event,
+        const DepartureAlarmScheduleResult.skipped('departure_acknowledged'),
+      );
     }
     if (origin == null) {
       if (fallbackAt != null) {
@@ -404,7 +455,13 @@ class DepartureAlarmService {
             additionalBody: '현재 위치를 확인하지 못한 예상 시간입니다.',
           );
         }
-        return const DepartureAlarmScheduleResult.skipped('fallback_retained');
+        return DepartureAlarmScheduleResult.scheduled(
+          notifyAt: fallbackAt,
+          travelMinutes: preferences.getInt(_lastTravelKey(event)),
+          rearmedPreflightId: preflightRearmed
+              ? _stableAlarmId(eventAlarmKey(event, 'departure_preflight'))
+              : null,
+        );
       }
       if (fireDueDeparture) {
         if (!await _canFireDueDeparture(departureKey)) {
@@ -479,15 +536,12 @@ class DepartureAlarmService {
       );
     }
 
-    if (fallbackAt != null && !fallbackAt.isAfter(_currentTime)) {
-      return const DepartureAlarmScheduleResult.skipped('fallback_already_due');
-    }
     var notifyAt = shouldFireNow
         ? _currentTime.add(_immediateNotificationDelay)
         : departAt;
     if (freshLocation && fallbackAt != null) {
       final delta = departAt.difference(fallbackAt).abs();
-      if (delta < const Duration(minutes: 5)) {
+      if (delta < const Duration(minutes: 5) && fallbackAt.isAfter(now)) {
         notifyAt = fallbackAt;
         shouldFireNow = false;
       }
@@ -498,6 +552,12 @@ class DepartureAlarmService {
         const DepartureAlarmScheduleResult.skipped(
           'departure_repeat_throttled',
         ),
+      );
+    }
+    if (await _isDepartureAcknowledged(event)) {
+      return _recordAndReturnScheduleResult(
+        event,
+        const DepartureAlarmScheduleResult.skipped('departure_acknowledged'),
       );
     }
     final visibleScheduled = await _scheduleVisibleDepartureNotification(
@@ -519,6 +579,11 @@ class DepartureAlarmService {
         _freshRouteKey(event),
         _freshRouteSignature(event),
       );
+      await preferences.setString(
+        _freshNotifyKey(event),
+        notifyAt.toIso8601String(),
+      );
+      await preferences.remove(_arrivedKey(event));
     }
     int? rearmedPreflightId;
     if (!shouldFireNow) {
@@ -640,10 +705,6 @@ class DepartureAlarmService {
     if (resolvedEventId.isEmpty) {
       return const DepartureAlarmScheduleResult.skipped('missing_event_id');
     }
-    if (fallbackAt != null && !fallbackAt.isAfter(_currentTime)) {
-      return const DepartureAlarmScheduleResult.skipped('fallback_already_due');
-    }
-
     final resolvedUserId = userId ?? _currentSupabaseUserId();
     if (resolvedUserId == null || resolvedUserId.isEmpty) {
       return const DepartureAlarmScheduleResult.skipped('signed_out');
@@ -1357,8 +1418,8 @@ class DepartureAlarmService {
   /// 출발지 위치를 확인한다.
   ///
   /// [cacheOnly] 가 true이면 라이브 GPS/네이티브 위치 조회를 건너뛰고
-  /// SharedPreferences에 저장된 캐시만 반환한다. 백그라운드 isolate(모니터·
-  /// preflight 콜백) 에서 호출할 때는 반드시 true로 설정해야 한다.
+  /// SharedPreferences에 저장된 캐시만 반환한다. 백그라운드 모니터는
+  /// LocationManager 과다 호출 방지를 위해 반드시 true로 설정한다.
   /// 라이브 위치 요청은 백그라운드에서 LocationManager 폭주와 CPU 과다 사용을
   /// 일으키며 삼성 계열 기기에서 앱 강제 종료의 직접 원인이 된다.
   Future<GeoPoint?> _resolveOriginLocation({bool cacheOnly = false}) async {
@@ -1396,21 +1457,28 @@ class DepartureAlarmService {
     return _loadCachedOrigin();
   }
 
-  Future<GeoPoint?> _resolveFreshPreflightLocation() async {
-    final injected = _freshCurrentLocationProvider ?? _currentLocationProvider;
-    if (injected != null) {
-      return Future.any<GeoPoint?>([
-        injected(),
-        Future<GeoPoint?>.delayed(const Duration(seconds: 15)),
-      ]);
-    }
+  Future<GeoPoint?> _resolveFreshPreflightLocation({
+    required void Function(double? accuracyMeters) onAccuracy,
+  }) async {
     try {
-      return await Future.any<GeoPoint?>([
-        _permissions.getFreshCurrentLocation(
+      final injected =
+          _freshCurrentLocationProvider ?? _currentLocationProvider;
+      if (injected != null) {
+        onAccuracy(_freshLocationAccuracyProvider?.call());
+        return await Future.any<GeoPoint?>([
+          injected(),
+          Future<GeoPoint?>.delayed(const Duration(seconds: 15)),
+        ]);
+      }
+      final permissions = _permissions;
+      final origin = await Future.any<GeoPoint?>([
+        permissions.getFreshCurrentLocation(
           requireBackgroundPermission: true,
         ),
         Future<GeoPoint?>.delayed(const Duration(seconds: 15)),
       ]);
+      onAccuracy(permissions.lastFreshLocationAccuracyMeters);
+      return origin;
     } catch (error) {
       debugPrint('Departure preflight fresh location failed: $error');
       return null;
@@ -1448,6 +1516,12 @@ class DepartureAlarmService {
 
   String _freshRouteKey(EventModel event) =>
       '$_freshRouteKeyPrefix${eventAlarmKey(event, 'departure')}';
+
+  String _freshNotifyKey(EventModel event) =>
+      '$_freshNotifyKeyPrefix${eventAlarmKey(event, 'departure')}';
+
+  String _arrivedKey(EventModel event) =>
+      '$_arrivedKeyPrefix${eventAlarmKey(event, 'departure')}';
 
   String _lastTravelKey(EventModel event) =>
       '$_lastTravelPrefix${eventAlarmKey(event, 'departure')}';

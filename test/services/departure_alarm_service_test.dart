@@ -436,6 +436,42 @@ void main() {
         DateTime(day.year, day.month, day.day, 22, 40));
     expect(travel.lastSkipRemote, isFalse);
     expect(await service.canReplacePendingDeparture(event), isFalse);
+
+    travel.routeEstimate = const TravelTimeBufferEstimate(
+      buffer: Duration(minutes: 90),
+      source: TravelTimeBufferSource.tmap,
+      reason: 'monitor cached estimate',
+    );
+    await service.refreshUpcoming(userId: event.userId);
+    expect(notifications.departureNotifyAts.last,
+        DateTime(day.year, day.month, day.day, 23, 40));
+
+    now = DateTime(day.year, day.month, day.day, 22, 40);
+    travel.routeEstimate = const TravelTimeBufferEstimate(
+      buffer: Duration(minutes: 61),
+      source: TravelTimeBufferSource.tmap,
+      reason: 'within five minutes',
+    );
+    final close = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: checked.notifyAt,
+    );
+    expect(close.notifyAt, checked.notifyAt);
+
+    now = DateTime(day.year, day.month, day.day, 23, 40);
+    travel.routeEstimate = const TravelTimeBufferEstimate(
+      buffer: Duration(minutes: 150),
+      source: TravelTimeBufferSource.tmap,
+      reason: 'late route',
+    );
+    final late = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: checked.notifyAt,
+    );
+    expect(late.notifyAt, now.add(const Duration(seconds: 3)));
+    expect(notifications.criticalBodies.last, contains('지금 출발해도 약'));
   });
 
   test('fresh location failure keeps the booked departure and advances check',
@@ -454,6 +490,7 @@ void main() {
     );
     final notifications = _FakeNotificationService();
     final preflight = _FakeDeparturePreflightScheduler();
+    final cancelledPreflights = <int>[];
     final service = DepartureAlarmService(
       eventRepository: _FakeEventRepository(events: [event]),
       currentLocationProvider: () async =>
@@ -468,7 +505,10 @@ void main() {
       ),
       notificationService: notifications,
       preflightScheduler: preflight.call,
-      preflightCanceller: (id) async => true,
+      preflightCanceller: (id) async {
+        cancelledPreflights.add(id);
+        return true;
+      },
       now: () => now,
     );
 
@@ -483,11 +523,178 @@ void main() {
       fallbackAt: booked.notifyAt,
     );
 
-    expect(result.skippedReason, 'fallback_retained');
+    expect(result.isScheduled, isTrue);
     expect(notifications.departureNotifyAts, [booked.notifyAt]);
     expect(notifications.cancelledNotificationIds, isEmpty);
+    expect(cancelledPreflights, isEmpty);
     expect(preflight.preflightTimes.last,
         DateTime(day.year, day.month, day.day, 10));
+
+    now = DateTime(day.year, day.month, day.day, 10);
+    final finalFailure = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+    expect(finalFailure.notifyAt, booked.notifyAt);
+    expect(notifications.criticalBodies.last, contains('현재 위치를 확인하지 못한 예상 시간'));
+  });
+
+  test('arrival cancellation persists across refresh only with accurate fix',
+      () async {
+    AppEnv.markSupabaseInitialized();
+    final day = DateTime(DateTime.now().year + 1, 5, 8);
+    var now = DateTime(day.year, day.month, day.day, 9);
+    final event = EventModel(
+      id: 'event-arrived',
+      userId: 'user-1',
+      title: '도착 일정',
+      startAt: DateTime(day.year, day.month, day.day, 12),
+      location: '목적지',
+      locationLat: 36.327,
+      locationLng: 127.427,
+    );
+    final notifications = _FakeNotificationService();
+    final preflight = _FakeDeparturePreflightScheduler();
+    final travel = _FakeTravelTimeBufferService(
+      routeEstimate: const TravelTimeBufferEstimate(
+        buffer: Duration(minutes: 90),
+        source: TravelTimeBufferSource.tmap,
+        reason: 'test',
+      ),
+    );
+    final service = DepartureAlarmService(
+      eventRepository: _FakeEventRepository(events: [event]),
+      currentLocationProvider: () async =>
+          const GeoPoint(latitude: 37.5, longitude: 127),
+      freshCurrentLocationProvider: () async =>
+          const GeoPoint(latitude: 36.327, longitude: 127.427),
+      freshLocationAccuracyProvider: () => 20,
+      travelTimeBufferService: travel,
+      notificationService: notifications,
+      preflightScheduler: preflight.call,
+      preflightCanceller: (id) async => true,
+      now: () => now,
+    );
+    final booked = await service.scheduleForEvent(
+      event,
+      rescheduleMonitor: false,
+    );
+    now = DateTime(day.year, day.month, day.day, 9, 40);
+    final result = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+
+    expect(result.skippedReason, 'already_at_destination');
+    expect(notifications.cancelledNotificationIds, hasLength(1));
+    await service.refreshUpcoming(userId: event.userId);
+    expect(notifications.departureNotifyAts, [booked.notifyAt]);
+  });
+
+  test('poor fresh accuracy does not cancel departure near destination',
+      () async {
+    AppEnv.markSupabaseInitialized();
+    final day = DateTime(DateTime.now().year + 1, 5, 8);
+    var now = DateTime(day.year, day.month, day.day, 9);
+    final event = EventModel(
+      id: 'event-poor-accuracy',
+      userId: 'user-1',
+      title: '도착 일정',
+      startAt: DateTime(day.year, day.month, day.day, 12),
+      location: '목적지',
+      locationLat: 36.327,
+      locationLng: 127.427,
+    );
+    final notifications = _FakeNotificationService();
+    final preflight = _FakeDeparturePreflightScheduler();
+    final service = DepartureAlarmService(
+      eventRepository: _FakeEventRepository(events: [event]),
+      currentLocationProvider: () async =>
+          const GeoPoint(latitude: 37.5, longitude: 127),
+      freshCurrentLocationProvider: () async =>
+          const GeoPoint(latitude: 36.327, longitude: 127.427),
+      freshLocationAccuracyProvider: () => 151,
+      travelTimeBufferService: _FakeTravelTimeBufferService(
+        routeEstimate: const TravelTimeBufferEstimate(
+          buffer: Duration(minutes: 90),
+          source: TravelTimeBufferSource.tmap,
+          reason: 'test',
+        ),
+      ),
+      notificationService: notifications,
+      preflightScheduler: preflight.call,
+      preflightCanceller: (id) async => true,
+      now: () => now,
+    );
+    final booked = await service.scheduleForEvent(
+      event,
+      rescheduleMonitor: false,
+    );
+    now = DateTime(day.year, day.month, day.day, 9, 40);
+    final result = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+
+    expect(result.isScheduled, isTrue);
+    expect(notifications.cancelledNotificationIds, isEmpty);
+    expect(
+        notifications.departureNotifyAts, [booked.notifyAt, booked.notifyAt]);
+  });
+
+  test('acknowledgement during fresh lookup prevents departure rebooking',
+      () async {
+    AppEnv.markSupabaseInitialized();
+    final day = DateTime(DateTime.now().year + 1, 5, 8);
+    var now = DateTime(day.year, day.month, day.day, 9);
+    final event = EventModel(
+      id: 'event-ack-race',
+      userId: 'user-1',
+      title: '출발 확인 경쟁',
+      startAt: DateTime(day.year, day.month, day.day, 12),
+      location: '목적지',
+      locationLat: 36.327,
+      locationLng: 127.427,
+    );
+    final notifications = _FakeNotificationService();
+    final service = DepartureAlarmService(
+      eventRepository: _FakeEventRepository(events: [event]),
+      currentLocationProvider: () async =>
+          const GeoPoint(latitude: 37.5, longitude: 127),
+      freshCurrentLocationProvider: () async {
+        final preferences = await SharedPreferences.getInstance();
+        await preferences.setBool('departure_alarm:ack:${event.id}', true);
+        return const GeoPoint(latitude: 37.5, longitude: 127);
+      },
+      freshLocationAccuracyProvider: () => 10,
+      travelTimeBufferService: _FakeTravelTimeBufferService(
+        routeEstimate: const TravelTimeBufferEstimate(
+          buffer: Duration(minutes: 90),
+          source: TravelTimeBufferSource.tmap,
+          reason: 'test',
+        ),
+      ),
+      notificationService: notifications,
+      preflightScheduler: _FakeDeparturePreflightScheduler().call,
+      preflightCanceller: (id) async => true,
+      now: () => now,
+    );
+    final booked = await service.scheduleForEvent(
+      event,
+      rescheduleMonitor: false,
+    );
+    now = DateTime(day.year, day.month, day.day, 9, 40);
+    final result = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+
+    expect(result.skippedReason, 'departure_acknowledged');
+    expect(notifications.departureNotifyAts, [booked.notifyAt]);
   });
 
   test(
@@ -561,8 +768,8 @@ void main() {
       userId: event.userId,
       fallbackAt: refreshedNotifyAt,
     );
-    expect(overdue.skippedReason, 'fallback_already_due');
-    expect(notifications.departureIds, hasLength(2));
+    expect(overdue.notifyAt, now.add(const Duration(seconds: 3)));
+    expect(notifications.departureIds, hasLength(3));
   });
 
   group('P5b departure regression', () {
@@ -790,7 +997,8 @@ void main() {
       });
     }
 
-    test('preflight removes the fired record if no preflight is rebooked',
+    test(
+        'preflight fires immediately when the retained departure time has passed',
         () async {
       final recurring = event.copyWith(recurrenceRule: 'FREQ=DAILY');
       events.events[0] = recurring;
@@ -805,7 +1013,7 @@ void main() {
         fallbackAt: booked.notifyAt,
       );
 
-      expect(result.skippedReason, 'fallback_already_due');
+      expect(result.notifyAt, now.add(const Duration(seconds: 3)));
       expect(cancelledPreflightIds, [
         notifications.notificationIdFor(
           eventAlarmKey(recurring, 'departure_preflight'),

@@ -9,6 +9,8 @@ import 'battery_optimization_service.dart';
 import 'notification_service.dart';
 
 class AppPermissionService {
+  double? lastFreshLocationAccuracyMeters;
+
   AppPermissionService({
     NotificationService? notificationService,
     SharedPreferencesAsync? preferences,
@@ -321,6 +323,7 @@ class AppPermissionService {
     bool requireBackgroundPermission = false,
   }) async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return null;
+    lastFreshLocationAccuracyMeters = null;
     if (requireBackgroundPermission && !await isBackgroundLocationOptedIn()) {
       return null;
     }
@@ -334,6 +337,11 @@ class AppPermissionService {
           result['source'] != 'current_request') {
         return null;
       }
+      final accuracy = _doubleValue(result['accuracyMeters']);
+      lastFreshLocationAccuracyMeters =
+          accuracy != null && accuracy.isFinite && accuracy >= 0
+              ? accuracy
+              : null;
       final time = result['timestampMillis'];
       final requestAge = result['requestAgeMillis'];
       final fixAge = result['fixAgeMillis'];
