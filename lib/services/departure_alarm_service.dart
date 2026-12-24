@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:android_alarm_manager_plus/android_alarm_manager_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -110,6 +111,7 @@ class DepartureAlarmService {
   const DepartureAlarmService({
     AppPermissionService? permissionService,
     Future<GeoPoint?> Function()? currentLocationProvider,
+    Future<GeoPoint?> Function()? freshCurrentLocationProvider,
     TravelTimeBufferService? travelTimeBufferService,
     NotificationService? notificationService,
     EventRepository? eventRepository,
@@ -122,6 +124,7 @@ class DepartureAlarmService {
     DateTime Function()? now,
   })  : _permissionService = permissionService,
         _currentLocationProvider = currentLocationProvider,
+        _freshCurrentLocationProvider = freshCurrentLocationProvider,
         _travelTimeBufferService = travelTimeBufferService,
         _notificationService = notificationService,
         _eventRepository = eventRepository,
@@ -155,7 +158,9 @@ class DepartureAlarmService {
   static const Duration _immediateNotificationDelay = Duration(seconds: 3);
   // Start the recalculation before the visible fallback is due so they cannot
   // both post an alarm at the same time.
-  static const Duration _preflightLeadTime = Duration(seconds: 30);
+  static const Duration _preflightMinimumLead = Duration(minutes: 1);
+  static const Duration _preflightLastLead = Duration(minutes: 10);
+  static const Duration _preflightMiddleLead = Duration(minutes: 30);
   static const String _lastEventIdKey = 'departure_alarm:last_event_id';
   static const String _lastEventTitleKey = 'departure_alarm:last_event_title';
   static const String _lastStatusKey = 'departure_alarm:last_status';
@@ -182,9 +187,12 @@ class DepartureAlarmService {
   static const String cachedOriginLatKey = 'departure_alarm:cached_origin_lat';
   static const String cachedOriginLngKey = 'departure_alarm:cached_origin_lng';
   static const String cachedOriginAtKey = 'departure_alarm:cached_origin_at';
+  static const String _freshRouteKeyPrefix = 'departure_alarm:fresh_route:';
+  static const String _lastTravelPrefix = 'departure_alarm:travel_minutes:';
 
   final AppPermissionService? _permissionService;
   final Future<GeoPoint?> Function()? _currentLocationProvider;
+  final Future<GeoPoint?> Function()? _freshCurrentLocationProvider;
   final TravelTimeBufferService? _travelTimeBufferService;
   final NotificationService? _notificationService;
   final EventRepository? _eventRepository;
@@ -280,6 +288,11 @@ class DepartureAlarmService {
     if (startAt == null || destinationLat == null || destinationLng == null) {
       return false;
     }
+    final preferences = await SharedPreferences.getInstance();
+    final freshRouteKey = _freshRouteKey(event);
+    if (preferences.getString(freshRouteKey) == _freshRouteSignature(event)) {
+      return false;
+    }
     final origin = await _resolveOriginLocation(cacheOnly: true);
     if (origin == null) return false;
 
@@ -322,6 +335,7 @@ class DepartureAlarmService {
     bool fireDueDeparture = false,
     bool cacheOnlyLocation = false,
     DateTime? fallbackAt,
+    bool freshLocation = false,
   }) async {
     final startAt = event.startAt;
     final destinationLat = event.locationLat;
@@ -350,9 +364,46 @@ class DepartureAlarmService {
         ? eventAlarmKey(event, 'departure')
         : event.id;
 
-    final origin = await _resolveOriginLocation(cacheOnly: cacheOnlyLocation);
+    final origin = freshLocation
+        ? await _resolveFreshPreflightLocation()
+        : await _resolveOriginLocation(cacheOnly: cacheOnlyLocation);
+    if (freshLocation &&
+        origin != null &&
+        _distanceMeters(
+              origin: origin,
+              latitude: destinationLat,
+              longitude: destinationLng,
+            ) <=
+            300) {
+      await _cancelDepartureArtifacts(
+        event.id,
+        dateSuffix:
+            isRecurringAlarmEvent(event) ? eventAlarmDateSuffix(startAt) : null,
+      );
+      return const DepartureAlarmScheduleResult.skipped(
+          'already_at_destination');
+    }
     if (origin == null) {
       if (fallbackAt != null) {
+        final preferences = await SharedPreferences.getInstance();
+        final preflightRearmed = await _scheduleDeparturePreflight(
+          event: event,
+          notifyAt: fallbackAt,
+          fallbackAt: fallbackAt,
+          travelMinutes: preferences.getInt(_lastTravelKey(event)) ?? 60,
+          safetyMargin: safetyMarginOverride ?? safetyMargin,
+          travelMode: travelModeOverride ?? _travelModeFromEvent(event),
+        );
+        if (!preflightRearmed) {
+          await _scheduleVisibleDepartureNotification(
+            event: event,
+            notifyAt: fallbackAt,
+            travelMinutes: preferences.getInt(_lastTravelKey(event)),
+            safetyMargin: safetyMarginOverride ?? safetyMargin,
+            isDueNow: false,
+            additionalBody: '현재 위치를 확인하지 못한 예상 시간입니다.',
+          );
+        }
         return const DepartureAlarmScheduleResult.skipped('fallback_retained');
       }
       if (fireDueDeparture) {
@@ -406,11 +457,13 @@ class DepartureAlarmService {
       travelModeOverride: travelModeOverride,
       cacheOnlyLocation: cacheOnlyLocation,
     );
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setInt(_lastTravelKey(event), estimate.minutes);
     final resolvedSafetyMargin =
         safetyMarginOverride ?? const Duration(minutes: defaultSafetyMarginMin);
     final departAt = startAt.subtract(estimate.buffer + resolvedSafetyMargin);
     final now = _currentTime;
-    final shouldFireNow = !departAt.isAfter(now);
+    var shouldFireNow = !departAt.isAfter(now);
     if (shouldFireNow && !fireDueDeparture) {
       await _cancelInvalidPendingDeparture(
         event,
@@ -429,6 +482,16 @@ class DepartureAlarmService {
     if (fallbackAt != null && !fallbackAt.isAfter(_currentTime)) {
       return const DepartureAlarmScheduleResult.skipped('fallback_already_due');
     }
+    var notifyAt = shouldFireNow
+        ? _currentTime.add(_immediateNotificationDelay)
+        : departAt;
+    if (freshLocation && fallbackAt != null) {
+      final delta = departAt.difference(fallbackAt).abs();
+      if (delta < const Duration(minutes: 5)) {
+        notifyAt = fallbackAt;
+        shouldFireNow = false;
+      }
+    }
     if (shouldFireNow && !await _canFireDueDeparture(departureKey)) {
       return _recordAndReturnScheduleResult(
         event,
@@ -437,22 +500,33 @@ class DepartureAlarmService {
         ),
       );
     }
-    final notifyAt = shouldFireNow
-        ? _currentTime.add(_immediateNotificationDelay)
-        : departAt;
     final visibleScheduled = await _scheduleVisibleDepartureNotification(
       event: event,
       notifyAt: notifyAt,
       travelMinutes: estimate.minutes,
       safetyMargin: resolvedSafetyMargin,
       isDueNow: shouldFireNow,
+      additionalBody: freshLocation &&
+              shouldFireNow &&
+              startAt.isBefore(
+                _currentTime.add(estimate.buffer),
+              )
+          ? '지금 출발해도 약 ${(_currentTime.add(estimate.buffer).difference(startAt).inSeconds / 60).ceil()}분 늦을 수 있어요.'
+          : null,
     );
+    if (freshLocation && visibleScheduled) {
+      await preferences.setString(
+        _freshRouteKey(event),
+        _freshRouteSignature(event),
+      );
+    }
     int? rearmedPreflightId;
     if (!shouldFireNow) {
       final rearmed = await _scheduleDeparturePreflight(
         event: event,
         notifyAt: notifyAt,
         fallbackAt: visibleScheduled ? notifyAt : null,
+        travelMinutes: estimate.minutes,
         safetyMargin: resolvedSafetyMargin,
         travelMode: travelModeOverride ?? _travelModeFromEvent(event),
       );
@@ -630,6 +704,7 @@ class DepartureAlarmService {
       travelModeOverride: travelMode,
       fireDueDeparture: true,
       fallbackAt: fallbackAt,
+      freshLocation: true,
     );
   }
 
@@ -948,12 +1023,26 @@ class DepartureAlarmService {
     required EventModel event,
     required DateTime notifyAt,
     required DateTime? fallbackAt,
+    required int travelMinutes,
     required Duration safetyMargin,
     required MapTravelMode travelMode,
   }) async {
-    final preflightAt =
-        fallbackAt == null ? notifyAt : notifyAt.subtract(_preflightLeadTime);
-    if (!preflightAt.isAfter(_currentTime)) {
+    final departureAt = fallbackAt ?? notifyAt;
+    final lead = Duration(minutes: travelMinutes.clamp(60, 180));
+    final candidates = <DateTime>[
+      departureAt.subtract(lead),
+      departureAt.subtract(_preflightMiddleLead),
+      departureAt.subtract(_preflightLastLead),
+    ]..sort();
+    final earliestAllowed = _currentTime.add(_preflightMinimumLead);
+    DateTime? preflightAt;
+    for (final candidate in candidates) {
+      if (!candidate.isBefore(earliestAllowed)) {
+        preflightAt = candidate;
+        break;
+      }
+    }
+    if (preflightAt == null) {
       return false;
     }
 
@@ -987,7 +1076,7 @@ class DepartureAlarmService {
         params: <String, dynamic>{
           'event_id': event.id,
           'user_id': event.userId,
-          if (fallbackAt != null) 'fallback_at': fallbackAt.toIso8601String(),
+          'fallback_at': departureAt.toIso8601String(),
           if (isRecurringAlarmEvent(event))
             'occurrence_start_at': event.startAt!.toIso8601String(),
         },
@@ -1005,15 +1094,17 @@ class DepartureAlarmService {
     required int? travelMinutes,
     required Duration safetyMargin,
     required bool isDueNow,
+    String? additionalBody,
   }) async {
     final notificationId = _notifications.notificationIdFor(
       eventAlarmKey(event, 'departure'),
     );
     final body = _bodyFor(
-      event,
-      travelMinutes,
-      safetyMargin: safetyMargin,
-    );
+          event,
+          travelMinutes,
+          safetyMargin: safetyMargin,
+        ) +
+        (additionalBody == null ? '' : '\n$additionalBody');
     final payload = NotificationService.departurePayloadFor(
       event.id,
       occurrence: isRecurringAlarmEvent(event)
@@ -1305,6 +1396,46 @@ class DepartureAlarmService {
     return _loadCachedOrigin();
   }
 
+  Future<GeoPoint?> _resolveFreshPreflightLocation() async {
+    final injected = _freshCurrentLocationProvider ?? _currentLocationProvider;
+    if (injected != null) {
+      return Future.any<GeoPoint?>([
+        injected(),
+        Future<GeoPoint?>.delayed(const Duration(seconds: 15)),
+      ]);
+    }
+    try {
+      return await Future.any<GeoPoint?>([
+        _permissions.getFreshCurrentLocation(
+          requireBackgroundPermission: true,
+        ),
+        Future<GeoPoint?>.delayed(const Duration(seconds: 15)),
+      ]);
+    } catch (error) {
+      debugPrint('Departure preflight fresh location failed: $error');
+      return null;
+    }
+  }
+
+  int _distanceMeters({
+    required GeoPoint? origin,
+    required double latitude,
+    required double longitude,
+  }) {
+    if (origin == null) return 1 << 30;
+    const earthRadius = 6371000.0;
+    final lat1 = origin.latitude * math.pi / 180;
+    final lat2 = latitude * math.pi / 180;
+    final dLat = lat2 - lat1;
+    final dLng = (longitude - origin.longitude) * math.pi / 180;
+    final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
+        math.cos(lat1) *
+            math.cos(lat2) *
+            math.sin(dLng / 2) *
+            math.sin(dLng / 2);
+    return (earthRadius * 2 * math.asin(math.sqrt(a))).round();
+  }
+
   Future<void> _cacheLastOrigin(GeoPoint origin) async {
     final preferences = await SharedPreferences.getInstance();
     await preferences.setDouble(cachedOriginLatKey, origin.latitude);
@@ -1314,6 +1445,15 @@ class DepartureAlarmService {
       _currentTime.toIso8601String(),
     );
   }
+
+  String _freshRouteKey(EventModel event) =>
+      '$_freshRouteKeyPrefix${eventAlarmKey(event, 'departure')}';
+
+  String _lastTravelKey(EventModel event) =>
+      '$_lastTravelPrefix${eventAlarmKey(event, 'departure')}';
+
+  String _freshRouteSignature(EventModel event) =>
+      '${event.startAt?.toIso8601String()}|${event.locationLat}|${event.locationLng}';
 
   Future<GeoPoint?> _loadCachedOrigin() async {
     final preferences = await SharedPreferences.getInstance();

@@ -61,7 +61,7 @@ void main() {
     expect(preflight.eventIds.single, 'event-1');
     expect(
       preflight.preflightTimes.single,
-      result.notifyAt!.subtract(const Duration(seconds: 30)),
+      result.notifyAt!.subtract(const Duration(minutes: 30)),
     );
     expect(preflight.safetyMargins.single, const Duration(minutes: 20));
     expect(notifications.criticalTitles, ['지금 출발해야 해요']);
@@ -371,10 +371,123 @@ void main() {
     expect(preflight.eventIds.single, 'event-1');
     expect(
       preflight.preflightTimes.single,
-      result.notifyAt!.subtract(const Duration(seconds: 30)),
+      result.notifyAt!.subtract(const Duration(minutes: 30)),
     );
     expect(notifications.criticalTitles, ['지금 출발해야 해요']);
     expect(notifications.titles, isEmpty);
+  });
+
+  test('uses fresh route and advances staged checks for 1:00 event', () async {
+    AppEnv.markSupabaseInitialized();
+    final day = DateTime(DateTime.now().year + 1, 5, 8);
+    var now = DateTime(day.year, day.month, day.day, 21);
+    final event = EventModel(
+      id: 'event-stage',
+      userId: 'user-1',
+      title: '새벽 일정',
+      startAt: DateTime(day.year, day.month, day.day + 1, 1),
+      location: '목적지',
+      locationLat: 36.327,
+      locationLng: 127.427,
+    );
+    final notifications = _FakeNotificationService();
+    final preflight = _FakeDeparturePreflightScheduler();
+    final travel = _FakeTravelTimeBufferService(
+      routeEstimate: const TravelTimeBufferEstimate(
+        buffer: Duration(minutes: 90),
+        source: TravelTimeBufferSource.tmap,
+        reason: 'initial',
+      ),
+    );
+    final service = DepartureAlarmService(
+      eventRepository: _FakeEventRepository(events: [event]),
+      currentLocationProvider: () async =>
+          const GeoPoint(latitude: 37.5, longitude: 127),
+      freshCurrentLocationProvider: () async =>
+          const GeoPoint(latitude: 37.49, longitude: 127.01),
+      travelTimeBufferService: travel,
+      notificationService: notifications,
+      preflightScheduler: preflight.call,
+      now: () => now,
+    );
+
+    final booked = await service.scheduleForEvent(
+      event,
+      rescheduleMonitor: false,
+    );
+    expect(booked.notifyAt, DateTime(day.year, day.month, day.day, 23, 10));
+    expect(preflight.preflightTimes.single,
+        DateTime(day.year, day.month, day.day, 21, 40));
+
+    now = DateTime(day.year, day.month, day.day, 21, 40);
+    travel.routeEstimate = const TravelTimeBufferEstimate(
+      buffer: Duration(minutes: 60),
+      source: TravelTimeBufferSource.tmap,
+      reason: 'fresh route',
+    );
+    final checked = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+
+    expect(checked.notifyAt, DateTime(day.year, day.month, day.day, 23, 40));
+    expect(preflight.preflightTimes.last,
+        DateTime(day.year, day.month, day.day, 22, 40));
+    expect(travel.lastSkipRemote, isFalse);
+    expect(await service.canReplacePendingDeparture(event), isFalse);
+  });
+
+  test('fresh location failure keeps the booked departure and advances check',
+      () async {
+    AppEnv.markSupabaseInitialized();
+    final day = DateTime(DateTime.now().year + 1, 5, 8);
+    var now = DateTime(day.year, day.month, day.day, 9);
+    final event = EventModel(
+      id: 'event-no-fix',
+      userId: 'user-1',
+      title: '출발 테스트',
+      startAt: DateTime(day.year, day.month, day.day, 12),
+      location: '목적지',
+      locationLat: 36.327,
+      locationLng: 127.427,
+    );
+    final notifications = _FakeNotificationService();
+    final preflight = _FakeDeparturePreflightScheduler();
+    final service = DepartureAlarmService(
+      eventRepository: _FakeEventRepository(events: [event]),
+      currentLocationProvider: () async =>
+          const GeoPoint(latitude: 37.5, longitude: 127),
+      freshCurrentLocationProvider: () async => null,
+      travelTimeBufferService: _FakeTravelTimeBufferService(
+        routeEstimate: const TravelTimeBufferEstimate(
+          buffer: Duration(minutes: 90),
+          source: TravelTimeBufferSource.tmap,
+          reason: 'test',
+        ),
+      ),
+      notificationService: notifications,
+      preflightScheduler: preflight.call,
+      preflightCanceller: (id) async => true,
+      now: () => now,
+    );
+
+    final booked = await service.scheduleForEvent(
+      event,
+      rescheduleMonitor: false,
+    );
+    now = DateTime(day.year, day.month, day.day, 9, 40);
+    final result = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+
+    expect(result.skippedReason, 'fallback_retained');
+    expect(notifications.departureNotifyAts, [booked.notifyAt]);
+    expect(notifications.cancelledNotificationIds, isEmpty);
+    expect(preflight.preflightTimes.last,
+        DateTime(day.year, day.month, day.day, 10));
   });
 
   test(
@@ -701,7 +814,8 @@ void main() {
       expect(notifications.cancelledNotificationIds, isEmpty);
     });
 
-    test('preflight keeps the rebooked record for the same alarm ID', () async {
+    test('preflight does not rebook checks less than one minute away',
+        () async {
       final booked =
           await service.scheduleForEvent(event, rescheduleMonitor: false);
       now = booked.notifyAt!.subtract(const Duration(seconds: 30));
@@ -716,8 +830,12 @@ void main() {
       );
 
       expect(result.isScheduled, isTrue);
-      expect(preflight.preflightTimes, hasLength(2));
-      expect(cancelledPreflightIds, isEmpty);
+      expect(preflight.preflightTimes, hasLength(1));
+      expect(cancelledPreflightIds, [
+        notifications.notificationIdFor(
+          eventAlarmKey(event, 'departure_preflight'),
+        ),
+      ]);
     });
 
     test('native departure action acknowledges only the delivered occurrence',
@@ -1691,7 +1809,7 @@ void main() {
 class _FakeTravelTimeBufferService extends TravelTimeBufferService {
   _FakeTravelTimeBufferService({required this.routeEstimate});
 
-  final TravelTimeBufferEstimate routeEstimate;
+  TravelTimeBufferEstimate routeEstimate;
   double? lastOriginLat;
   double? lastOriginLng;
 
