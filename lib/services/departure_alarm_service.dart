@@ -408,14 +408,22 @@ class DepartureAlarmService {
     }
     final accuracy = freshAccuracyMeters;
     final accurateFix = origin != null && accuracy != null && accuracy <= 150;
-    final atDestination = accurateFix &&
-        _distanceMeters(
-              origin: origin,
-              latitude: destinationLat,
-              longitude: destinationLng,
-            ) <=
-            300;
-    if (freshLocation && (atDestination || previouslyArrived && !accurateFix)) {
+    final distanceMeters = accurateFix
+        ? _distanceMeters(
+            origin: origin,
+            latitude: destinationLat,
+            longitude: destinationLng,
+          )
+        : null;
+    final atDestination = distanceMeters != null && distanceMeters <= 300;
+    // After arrival only a fix well outside the pin counts as leaving, so one
+    // jittered coordinate cannot bring the alert back.
+    final leftDestination = previouslyArrived &&
+        distanceMeters != null &&
+        accuracy != null &&
+        distanceMeters - accuracy > 500;
+    if (freshLocation &&
+        (atDestination || previouslyArrived && !leftDestination)) {
       if (atDestination && !previouslyArrived) {
         await _notifications.cancel(
           _notifications.notificationIdFor(eventAlarmKey(event, 'departure')),

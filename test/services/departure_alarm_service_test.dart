@@ -640,6 +640,100 @@ void main() {
     expect(notifications.pendingIds, {notifications.departureIds.last});
   });
 
+  test('arrival tolerates a jittered fix and only a far fix restores the alert',
+      () async {
+    AppEnv.markSupabaseInitialized();
+    final day = DateTime(DateTime.now().year + 1, 5, 8);
+    var now = DateTime(day.year, day.month, day.day, 9);
+    final event = EventModel(
+      id: 'event-arrived-jitter',
+      userId: 'user-1',
+      title: '도착 일정',
+      startAt: DateTime(day.year, day.month, day.day, 12),
+      location: '목적지',
+      locationLat: 36.327,
+      locationLng: 127.427,
+    );
+    final notifications = _FakeNotificationService();
+    final preflight = _FakeDeparturePreflightScheduler();
+    final cancelledPreflights = <int>[];
+    var accuracy = 20.0;
+    GeoPoint? freshOrigin =
+        const GeoPoint(latitude: 36.327, longitude: 127.427);
+    final service = DepartureAlarmService(
+      eventRepository: _FakeEventRepository(events: [event]),
+      currentLocationProvider: () async =>
+          const GeoPoint(latitude: 37.5, longitude: 127),
+      freshCurrentLocationProvider: () async => freshOrigin,
+      freshLocationAccuracyProvider: () => accuracy,
+      travelTimeBufferService: _FakeTravelTimeBufferService(
+        routeEstimate: const TravelTimeBufferEstimate(
+          buffer: Duration(minutes: 90),
+          source: TravelTimeBufferSource.tmap,
+          reason: 'test',
+        ),
+      ),
+      notificationService: notifications,
+      preflightScheduler: preflight.call,
+      preflightCanceller: (id) async {
+        cancelledPreflights.add(id);
+        return true;
+      },
+      now: () => now,
+    );
+    final booked = await service.scheduleForEvent(
+      event,
+      rescheduleMonitor: false,
+    );
+    now = DateTime(day.year, day.month, day.day, 9, 40);
+    final arrived = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+
+    expect(arrived.skippedReason, 'already_at_destination');
+    expect(notifications.cancelledNotificationIds, hasLength(1));
+    expect(notifications.pendingIds, isEmpty);
+
+    // One degree of latitude is about 111195m.
+    Future<void> expectStillArrived(
+        double metresNorth, double fixAccuracy) async {
+      now = preflight.preflightTimes.last;
+      freshOrigin = GeoPoint(
+        latitude: 36.327 + metresNorth / 111195,
+        longitude: 127.427,
+      );
+      accuracy = fixAccuracy;
+      final recheck = await service.runPreflightForEvent(
+        event.id,
+        userId: event.userId,
+        fallbackAt: booked.notifyAt,
+      );
+      expect(recheck.skippedReason, 'already_at_destination');
+      expect(preflight.preflightTimes.last.isAfter(now), isTrue);
+      expect(notifications.departureNotifyAts, [booked.notifyAt]);
+      expect(notifications.pendingIds, isEmpty);
+    }
+
+    // 320m - 120m and 560m - 150m stay inside the 500m leaving buffer.
+    await expectStillArrived(320, 120);
+    await expectStillArrived(560, 150);
+    expect(cancelledPreflights, isEmpty);
+
+    now = preflight.preflightTimes.last;
+    freshOrigin =
+        GeoPoint(latitude: 36.327 + 1000 / 111195, longitude: 127.427);
+    accuracy = 120;
+    final restored = await service.runPreflightForEvent(
+      event.id,
+      userId: event.userId,
+      fallbackAt: booked.notifyAt,
+    );
+    expect(restored.notifyAt, now.add(const Duration(seconds: 3)));
+    expect(notifications.pendingIds, {notifications.departureIds.last});
+  });
+
   test('poor fresh accuracy does not cancel departure near destination',
       () async {
     AppEnv.markSupabaseInitialized();
