@@ -76,3 +76,21 @@ cannot silently diverge.
 - A dispatch message carrying an [구현 담당] line already decided the
   route; follow it instead of re-deciding.
 <!-- IMPL-ROUTING-GUARD:END -->
+
+<!-- FINISH-RULE-V2:START -->
+## Finish rule v2 + global apply (mandatory, user rule 2026-12-25)
+Always do everything that can be done. Commit uncommitted changes; when
+mixed with other work, commit your own share separately. When work ends,
+always delete dirty files, worktrees and artifacts, merge into main and
+push when possible, delete the branch: all automatic, always, in every
+project. A completion report must not go out before that closure; run
+the finish gate first (OrcaLab/orca_finish_gate.py check_closure) and
+close or directly take over anything it flags instead of reporting done.
+<!-- GLOBAL-APPLY-RULE:START -->
+Every user instruction and every Muse fix or structure change applies
+immediately to ALL projects, including projects created later, always.
+Never count a single-project fix as done: roll it out through the
+common instruction body, the auto-discovery scope (global_scope) and
+the guards, and measure applied/total with zero missing as the goal.
+<!-- GLOBAL-APPLY-RULE:END -->
+<!-- FINISH-RULE-V2:END -->
