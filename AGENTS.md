@@ -60,11 +60,19 @@ cannot silently diverge.
   MiniMax; high difficulty (structure/security/payment/concurrency/
   global scope) stays with Codex. Decide at task start only; never
   switch in-progress work. When quota recovers, routing returns.
-- MiniMax remaining also < 10%: low/normal waits, high stays Codex.
-  GLM quota is reserved for independent review, not implementation.
-- Route minimax: run implementation with a MiniMax worker (e.g.
-  OrcaLab mcode_exec_safe.py safe launcher); do not start Codex.
-  Route wait: do not start low/normal implementation.
+- Lane fallback (OR): MiniMax remaining also < 10% sends low/normal to
+  GLM (GLM-5.3-Flash); Codex exhausted (0%) sends high to GLM (GLM-5.3
+  high, then GLM-5.4 high on failure). GLM implementation never
+  breaches the review reserve: known GLM remaining <= 30% waits with
+  the reason recorded. GLM-authored work is reviewed by MiniMax/main,
+  never by GLM itself.
+- Route minimax/glm: automatic. Define the Task with its difficulty
+  and submit start-task; the gateway reads live quota + difficulty and
+  starts the MiniMax/GLM implementation worker itself. Do not delegate
+  manually and do not start Codex. (run-minimax in impl_routing.py is
+  only for work outside the Orca Task flow.)
+  Route wait: only at/below the GLM 30% review reserve floor; do not
+  start implementation until quota recovers.
 - A dispatch message carrying an [구현 담당] line already decided the
   route; follow it instead of re-deciding.
 <!-- IMPL-ROUTING-GUARD:END -->
