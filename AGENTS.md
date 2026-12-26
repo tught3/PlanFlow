@@ -68,8 +68,6 @@ the guards, and measure applied/total with zero missing as the goal.
 <!-- GLOBAL-APPLY-RULE:END -->
 <!-- FINISH-RULE-V2:END -->
 
-
-
 <!-- IMPL-ROUTING-GUARD:START -->
 ## Implementation routing by Codex quota (all projects)
 - Before starting implementation, check the route:
