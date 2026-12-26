@@ -95,3 +95,12 @@ the guards, and measure applied/total with zero missing as the goal.
 - A dispatch message carrying an [구현 담당] line already decided the
   route; follow it instead of re-deciding.
 <!-- IMPL-ROUTING-GUARD:END -->
+
+<!-- TOKEN-STRUCTURE-GUARD:START -->
+## 토큰 구조 장치 사용 규칙 (필수)
+장치: `E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py` (예약 작업 DirectTakeover-TokenStructure 매일 09:25 operate, 장부 `.runtime\direct-takeover\token-structure-ledger.jsonl`)
+- 검토·리뷰 전: 대상 파일을 통째로 다시 읽지 말고 `python E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py review-context <파일...>` 를 실행해 그 출력(변경 파일 전문 + 미변경 파일 캐시 요약)을 검토 문맥으로 쓴다.
+- 계획·지시 발행 전: `python E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py plan-check "<계획 요지>"` 를 실행하고 `accepted:false`(duplicate/surge)면 같은 계획을 다시 발행하지 않는다.
+- 구현 출력·긴 로그를 문맥에 넣기 전: 표준입력으로 `python E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py cap-output` 에 통과시켜 상한(8,000자) 적용본만 쓴다. 예: `명령 | python E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py cap-output`
+- 이 블록을 지우거나 명령을 바꾸지 않는다. 전역 적용 감시(global_apply_guard.py)가 누락을 검출해 깨끗한 파일에 자동 적용한다.
+<!-- TOKEN-STRUCTURE-GUARD:END -->
