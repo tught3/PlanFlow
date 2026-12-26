@@ -1,4 +1,4 @@
-<!-- [WIKI:START] Personal Wiki Reference - 직접 수정 금지 -->
+﻿<!-- [WIKI:START] Personal Wiki Reference - 직접 수정 금지 -->
 <!-- 작업 경로: E:\FluxStudio\planflow -->
 <!-- 생성: 2026-05-24 09:48 -->
 
@@ -8,6 +8,16 @@
 - AI Behavior Rules: `00_Constitution/ai-behavior-rules.md`
 - Anti-Patterns: `00_Constitution/anti-patterns.md`
 - 프로젝트 노트 (PlanFlow): `03_Projects/FLUXSTUDIO/planflow.md`
+
+## 확정 선호 (CEO 승인)
+전체 목록: `04_Memory/Preference/` (status: confirmed, 총 14개). 작업과 관련 있어 보이면 열람할 것.
+
+최근 확정 5건:
+- **escalation_and_ai_handoff**:  (`04_Memory/Preference/escalation_and_ai_handoff.md`)
+- **보고양식맞춰서_완료보고해줘**: 모든 구현 작업이 끝나면 사용자가 요청한 항목별 결과를 빠짐없이 대조한 완료보고를 즉시 제공한다. 보고서는 한 번에 복사해 붙여넣기 쉽도록 하나의 자기완결형 Ma... (`04_Memory/Preference/보고양식맞춰서_완료보고해줘.md`)
+- **production_app_emulator_test**:  (`04_Memory/Preference/production_app_emulator_test.md`)
+- **instruction_md_auto_optimize**: 모든 세션·모든 도구에서 AGENTS.md·CLAUDE.md·preference 등 지시 문서를 추가/변경/삭제할 때, CEO에게 요청받지 않아도 자동으로 최적화... (`04_Memory/Preference/instruction_md_auto_optimize.md`)
+- **auto-finish-after-main-merge**:  (`04_Memory/Preference/auto-finish-after-main-merge.md`)
 
 <!-- [AI_WIKI_COMMON_RULES:START] -->
 ## AI_WIKI 공통 규칙
@@ -25,72 +35,3 @@
 
 ## 과거 기록 보관
 비관리 영역에 있던 과거 기록(원인 로그 등)은 `AGENTS_ARCHIVE.md`로 이전했다. 필요 시 열람.
-
-<!-- TOKEN-STRUCTURE-GUARD:START -->
-## 토큰 구조 장치 사용 규칙 (필수)
-장치: `E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py` (예약 작업 DirectTakeover-TokenStructure 매일 09:25 operate, 장부 `.runtime\direct-takeover\token-structure-ledger.jsonl`)
-- 검토·리뷰 전: 대상 파일을 통째로 다시 읽지 말고 `python E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py review-context <파일...>` 를 실행해 그 출력(변경 파일 전문 + 미변경 파일 캐시 요약)을 검토 문맥으로 쓴다.
-- 계획·지시 발행 전: `python E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py plan-check "<계획 요지>"` 를 실행하고 `accepted:false`(duplicate/surge)면 같은 계획을 다시 발행하지 않는다.
-- 구현 출력·긴 로그를 문맥에 넣기 전: 표준입력으로 `python E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py cap-output` 에 통과시켜 상한(8,000자) 적용본만 쓴다. 예: `명령 | python E:\FluxStudio\.tools\direct-takeover\token_structure_guard.py cap-output`
-- 이 블록을 지우거나 명령을 바꾸지 않는다. 전역 적용 감시(global_apply_guard.py)가 누락을 검출해 깨끗한 파일에 자동 적용한다.
-<!-- TOKEN-STRUCTURE-GUARD:END -->
-
-<!-- FINISH-RULE:START -->
-## Default finish rule (mandatory, user rule 2026-12-23)
-The user hates accumulated artifacts, branches and worktrees. Finishing any
-work means ALL of: commit uncommitted changes -> clean/delete dirty files and
-artifacts -> merge into main -> push -> remove the worktree -> delete the
-branch. Leave main only. Do not leave branches/worktrees/dirty files behind
-"for later". If something truly cannot be merged (conflict, unfinished,
-active), say so explicitly with the reason instead of silently leaving it.
-<!-- FINISH-RULE:END -->
-
-<!-- FINISH-RULE-BASELINE --> The integration baseline is origin/main.
-Never commit directly to a local main that is behind origin/main; start new
-work from origin/main and close it by pushing, so local and remote main
-cannot silently diverge.
-
-
-<!-- IMPL-ROUTING-GUARD:START -->
-## Implementation routing by Codex quota (all projects)
-- Before starting implementation, check the route:
-  python E:\FluxStudio\.tools\direct-takeover\impl_routing.py check --task "<task summary>" [--difficulty low|normal|high]
-- Codex weekly remaining >= 10%: Codex implements (as before).
-- Codex remaining < 10%: low/normal difficulty implementation goes to
-  MiniMax; high difficulty (structure/security/payment/concurrency/
-  global scope) stays with Codex. Decide at task start only; never
-  switch in-progress work. When quota recovers, routing returns.
-- Lane fallback (OR): MiniMax remaining also < 10% sends low/normal to
-  GLM (GLM-5.3-Flash); Codex exhausted (0%) sends high to GLM (GLM-5.3
-  high, then GLM-5.4 high on failure). GLM implementation never
-  breaches the review reserve: known GLM remaining <= 30% waits with
-  the reason recorded. GLM-authored work is reviewed by MiniMax/main,
-  never by GLM itself.
-- Route minimax/glm: automatic. Define the Task with its difficulty
-  and submit start-task; the gateway reads live quota + difficulty and
-  starts the MiniMax/GLM implementation worker itself. Do not delegate
-  manually and do not start Codex. (run-minimax in impl_routing.py is
-  only for work outside the Orca Task flow.)
-  Route wait: only at/below the GLM 30% review reserve floor; do not
-  start implementation until quota recovers.
-- A dispatch message carrying an [구현 담당] line already decided the
-  route; follow it instead of re-deciding.
-<!-- IMPL-ROUTING-GUARD:END -->
-
-<!-- FINISH-RULE-V2:START -->
-## Finish rule v2 + global apply (mandatory, user rule 2026-12-25)
-Always do everything that can be done. Commit uncommitted changes; when
-mixed with other work, commit your own share separately. When work ends,
-always delete dirty files, worktrees and artifacts, merge into main and
-push when possible, delete the branch: all automatic, always, in every
-project. A completion report must not go out before that closure; run
-the finish gate first (OrcaLab/orca_finish_gate.py check_closure) and
-close or directly take over anything it flags instead of reporting done.
-<!-- GLOBAL-APPLY-RULE:START -->
-Every user instruction and every Muse fix or structure change applies
-immediately to ALL projects, including projects created later, always.
-Never count a single-project fix as done: roll it out through the
-common instruction body, the auto-discovery scope (global_scope) and
-the guards, and measure applied/total with zero missing as the goal.
-<!-- GLOBAL-APPLY-RULE:END -->
-<!-- FINISH-RULE-V2:END -->
