@@ -82,3 +82,8 @@ ios/Flutter/ephemeral/
 apps-in-toss/node_modules/
 apps-in-toss/dist/
 apps-in-toss/.env.local
+
+# merge/diag temp (closeout 2026-12-26)
+.merge_file_*
+scripts/.diag_*_temp.ps1
+.claude/launch.json
