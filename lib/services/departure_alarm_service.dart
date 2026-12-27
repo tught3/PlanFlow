@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:android_alarm_manager_plus/android_alarm_manager_plus.dart';
@@ -10,7 +11,6 @@ import '../core/diag_logger.dart';
 import '../core/env.dart';
 import '../core/local_time.dart';
 import '../core/recurrence_expansion.dart';
-import '../core/supabase_auth_options.dart';
 import '../data/models/event_model.dart';
 import '../data/models/user_settings_model.dart';
 import '../data/repositories/event_repository.dart';
@@ -194,6 +194,8 @@ class DepartureAlarmService {
       'departure_alarm:fresh_notify_at:';
   static const String _arrivedKeyPrefix = 'departure_alarm:arrived:';
   static const String _lastTravelPrefix = 'departure_alarm:travel_minutes:';
+  static const String _preflightPrefix = 'departure_alarm:preflight:';
+  static const String _locationUnavailableBody = '현재 위치를 확인하지 못한 예상 시간입니다.';
 
   final AppPermissionService? _permissionService;
   final Future<GeoPoint?> Function()? _currentLocationProvider;
@@ -271,15 +273,31 @@ class DepartureAlarmService {
     /// 백그라운드 isolate(모니터·preflight 콜백)에서 호출할 때 true로 설정한다.
     /// 라이브 GPS 조회를 건너뛰고 캐시된 위치만 사용해 LocationManager 폭주를 막는다.
     bool cacheOnlyLocation = false,
-  }) =>
-      _scheduleForEvent(
-        event,
-        rescheduleMonitor: rescheduleMonitor,
-        safetyMarginOverride: safetyMarginOverride,
-        travelModeOverride: travelModeOverride,
-        fireDueDeparture: fireDueDeparture,
-        cacheOnlyLocation: cacheOnlyLocation,
-      );
+  }) async {
+    final settings =
+        (safetyMarginOverride == null || travelModeOverride == null) &&
+                event.hasValidLocationCoordinates &&
+                event.startAt?.isAfter(_currentTime) == true &&
+                _currentSupabaseUserId() == event.userId
+            ? await _loadSettings(event.userId)
+            : null;
+    return _scheduleForEvent(
+      event,
+      rescheduleMonitor: rescheduleMonitor,
+      safetyMarginOverride: safetyMarginOverride ??
+          (settings == null
+              ? null
+              : Duration(
+                  minutes: _settingsSafetyMarginMinutes(
+                      settings.departureSafetyMarginMin))),
+      travelModeOverride: travelModeOverride ??
+          (settings == null
+              ? null
+              : _travelModeFromSettings(settings.travelMode)),
+      fireDueDeparture: fireDueDeparture,
+      cacheOnlyLocation: cacheOnlyLocation,
+    );
+  }
 
   /// A pending alert can be displaced only when the cached route still places
   /// the departure time in the future. Preserve the fallback if timing is unknown.
@@ -342,6 +360,7 @@ class DepartureAlarmService {
     bool cacheOnlyLocation = false,
     DateTime? fallbackAt,
     bool freshLocation = false,
+    Future<bool> Function()? isPreflightCurrent,
   }) async {
     final startAt = event.startAt;
     final destinationLat = event.locationLat;
@@ -400,6 +419,9 @@ class DepartureAlarmService {
             onAccuracy: (accuracy) => freshAccuracyMeters = accuracy,
           )
         : await _resolveOriginLocation(cacheOnly: cacheOnlyLocation);
+    if (isPreflightCurrent != null && !await isPreflightCurrent()) {
+      return const DepartureAlarmScheduleResult.skipped('stale_preflight');
+    }
     if (await _isDepartureAcknowledged(event)) {
       return _recordAndReturnScheduleResult(
         event,
@@ -436,6 +458,7 @@ class DepartureAlarmService {
         travelMinutes: routePreferences.getInt(_lastTravelKey(event)) ?? 60,
         safetyMargin: safetyMarginOverride ?? safetyMargin,
         travelMode: travelModeOverride ?? _travelModeFromEvent(event),
+        isPreflightCurrent: isPreflightCurrent,
       );
     }
     if (freshLocation && origin != null) {
@@ -448,24 +471,34 @@ class DepartureAlarmService {
               'departure_time_passed');
         }
         final preferences = await SharedPreferences.getInstance();
+        final travelMinutes = preferences.getInt(_lastTravelKey(event));
+        final alreadyBooked = await _hasPendingDepartureAt(event, fallbackAt);
+        if (isPreflightCurrent != null && !await isPreflightCurrent()) {
+          return const DepartureAlarmScheduleResult.skipped('stale_preflight');
+        }
         final preflightRearmed = await _scheduleDeparturePreflight(
           event: event,
           notifyAt: fallbackAt,
           fallbackAt: fallbackAt,
-          travelMinutes: preferences.getInt(_lastTravelKey(event)) ?? 60,
+          travelMinutes: travelMinutes ?? 60,
           safetyMargin: safetyMarginOverride ?? safetyMargin,
           travelMode: travelModeOverride ?? _travelModeFromEvent(event),
+          isPreflightCurrent: isPreflightCurrent,
         );
-        final alreadyBooked = await _hasPendingDepartureAt(event, fallbackAt);
+        if (!preflightRearmed &&
+            isPreflightCurrent != null &&
+            !await isPreflightCurrent()) {
+          return const DepartureAlarmScheduleResult.skipped('stale_preflight');
+        }
         final visibleScheduled = (preflightRearmed && alreadyBooked) ||
             await _scheduleVisibleDepartureNotification(
               event: event,
               notifyAt: fallbackAt,
-              travelMinutes: preferences.getInt(_lastTravelKey(event)),
+              travelMinutes: travelMinutes,
               safetyMargin: safetyMarginOverride ?? safetyMargin,
               isDueNow: false,
               additionalBody:
-                  preflightRearmed ? null : '현재 위치를 확인하지 못한 예상 시간입니다.',
+                  preflightRearmed ? null : _locationUnavailableBody,
             );
         if (!visibleScheduled && !alreadyBooked && !preflightRearmed) {
           return const DepartureAlarmScheduleResult.skipped(
@@ -474,7 +507,7 @@ class DepartureAlarmService {
         }
         return DepartureAlarmScheduleResult.scheduled(
           notifyAt: fallbackAt,
-          travelMinutes: preferences.getInt(_lastTravelKey(event)),
+          travelMinutes: travelMinutes,
           rearmedPreflightId: preflightRearmed
               ? _stableAlarmId(eventAlarmKey(event, 'departure_preflight'))
               : null,
@@ -497,6 +530,7 @@ class DepartureAlarmService {
           safetyMargin: safetyMarginOverride ??
               const Duration(minutes: defaultSafetyMarginMin),
           isDueNow: true,
+          additionalBody: freshLocation ? _locationUnavailableBody : null,
         );
         if (!scheduled) {
           return _recordAndReturnScheduleResult(
@@ -522,7 +556,7 @@ class DepartureAlarmService {
       );
     }
 
-    final estimate = await _estimateDepartureTravelTime(
+    final routeEstimate = await _estimateDepartureTravelTime(
       event,
       origin: origin,
       destinationLat: destinationLat,
@@ -531,6 +565,18 @@ class DepartureAlarmService {
       travelModeOverride: travelModeOverride,
       cacheOnlyLocation: cacheOnlyLocation,
     );
+    final estimate = isPreflightCurrent != null &&
+            routeEstimate.source == TravelTimeBufferSource.coordinates
+        ? _estimateFromFreshDistance(
+            origin: origin,
+            latitude: destinationLat,
+            longitude: destinationLng,
+            mode: travelModeOverride ?? _travelModeFromEvent(event),
+          )
+        : routeEstimate;
+    if (isPreflightCurrent != null && !await isPreflightCurrent()) {
+      return const DepartureAlarmScheduleResult.skipped('stale_preflight');
+    }
     final preferences = await SharedPreferences.getInstance();
     await preferences.setInt(_lastTravelKey(event), estimate.minutes);
     final resolvedSafetyMargin =
@@ -577,6 +623,9 @@ class DepartureAlarmService {
         const DepartureAlarmScheduleResult.skipped('departure_acknowledged'),
       );
     }
+    if (isPreflightCurrent != null && !await isPreflightCurrent()) {
+      return const DepartureAlarmScheduleResult.skipped('stale_preflight');
+    }
     final visibleScheduled = await _scheduleVisibleDepartureNotification(
       event: event,
       notifyAt: notifyAt,
@@ -610,6 +659,7 @@ class DepartureAlarmService {
         safetyMargin: resolvedSafetyMargin,
         travelMode: travelModeOverride ?? _travelModeFromEvent(event),
         skippedReason: 'notification_schedule_failed',
+        isPreflightCurrent: isPreflightCurrent,
       );
     }
     int? rearmedPreflightId;
@@ -621,6 +671,7 @@ class DepartureAlarmService {
         travelMinutes: estimate.minutes,
         safetyMargin: resolvedSafetyMargin,
         travelMode: travelModeOverride ?? _travelModeFromEvent(event),
+        isPreflightCurrent: isPreflightCurrent,
       );
       if (rearmed) {
         rearmedPreflightId =
@@ -666,20 +717,29 @@ class DepartureAlarmService {
       );
     }
 
-    if (!await _hasPendingDepartureAt(event, notifyAt)) {
+    final alreadyBooked = await _hasPendingDepartureAt(event, notifyAt);
+    var visibleScheduled = alreadyBooked;
+    if (!alreadyBooked) {
       if (await _isDepartureAcknowledged(event)) {
         return _recordAndReturnScheduleResult(
           event,
           const DepartureAlarmScheduleResult.skipped('departure_acknowledged'),
         );
       }
-      final visibleScheduled = await _scheduleVisibleDepartureNotification(
+      visibleScheduled = await _scheduleVisibleDepartureNotification(
         event: event,
         notifyAt: notifyAt,
         travelMinutes: travelMinutes,
         safetyMargin: safetyMargin,
         isDueNow: false,
       );
+    }
+    final snapshot =
+        await _readPreflightSnapshot(eventAlarmKey(event, 'departure'));
+    if (!alreadyBooked ||
+        snapshot == null ||
+        snapshot.safetyMargin != safetyMargin ||
+        snapshot.travelMode != travelMode) {
       await _scheduleDeparturePreflight(
         event: event,
         notifyAt: notifyAt,
@@ -688,14 +748,13 @@ class DepartureAlarmService {
         safetyMargin: safetyMargin,
         travelMode: travelMode,
       );
-      if (!visibleScheduled) {
-        return _recordAndReturnScheduleResult(
-          event,
-          const DepartureAlarmScheduleResult.skipped(
-            'notification_schedule_failed',
-          ),
-        );
-      }
+    }
+    if (!visibleScheduled) {
+      return _recordAndReturnScheduleResult(
+        event,
+        const DepartureAlarmScheduleResult.skipped(
+            'notification_schedule_failed'),
+      );
     }
     return _recordAndReturnScheduleResult(
       event,
@@ -713,6 +772,7 @@ class DepartureAlarmService {
     required Duration safetyMargin,
     required MapTravelMode travelMode,
     String skippedReason = 'already_at_destination',
+    Future<bool> Function()? isPreflightCurrent,
   }) async {
     final rearmed = await _scheduleDeparturePreflight(
       event: event,
@@ -722,6 +782,7 @@ class DepartureAlarmService {
       safetyMargin: safetyMargin,
       travelMode: travelMode,
       checkUntilStart: true,
+      isPreflightCurrent: isPreflightCurrent,
     );
     return DepartureAlarmScheduleResult.skipped(
       skippedReason,
@@ -786,12 +847,52 @@ class DepartureAlarmService {
     DateTime? occurrenceStartAt,
     DateTime? fallbackAt,
     int? alarmId,
+    bool background = false,
+    DateTime? scheduledCheckAt,
   }) async {
     final suffix = occurrenceStartAt == null
         ? ''
         : ':${eventAlarmDateSuffix(occurrenceStartAt)}';
     final firedId = alarmId ??
         _stableAlarmId('${eventId.trim()}:departure_preflight$suffix');
+    if (background) {
+      final key = '${eventId.trim()}:departure$suffix';
+      final snapshot = await _readPreflightSnapshot(key);
+      if (snapshot == null) {
+        // A legacy alarm or an invalidated snapshot cannot authorize rebooking.
+        // Leave any visible fallback in place when no schedule is available.
+        return const DepartureAlarmScheduleResult.skipped('event_not_found');
+      }
+      if (snapshot.event.userId != userId ||
+          scheduledCheckAt == null ||
+          snapshot.checkAt?.isAtSameMomentAs(scheduledCheckAt) != true ||
+          (occurrenceStartAt != null &&
+              !snapshot.event.startAt!.isAtSameMomentAs(occurrenceStartAt))) {
+        return const DepartureAlarmScheduleResult.skipped('stale_preflight');
+      }
+      Future<bool> isCurrent() async =>
+          (await _readPreflightSnapshot(key))?.encoded == snapshot.encoded;
+
+      try {
+        return await _scheduleForEvent(
+          snapshot.event,
+          rescheduleMonitor: false,
+          safetyMarginOverride: snapshot.safetyMargin,
+          travelModeOverride: snapshot.travelMode,
+          fireDueDeparture: true,
+          fallbackAt: snapshot.departureAt,
+          freshLocation: true,
+          isPreflightCurrent: isCurrent,
+        );
+      } finally {
+        if (await isCurrent()) {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(
+              '$_preflightPrefix$key', snapshot.encode(consumed: true));
+          await _cancelDeparturePreflightById(firedId);
+        }
+      }
+    }
     DepartureAlarmScheduleResult? result;
     try {
       result = await _runPreflightForEvent(
@@ -832,7 +933,7 @@ class DepartureAlarmService {
         ? null
         : eventAlarmDateSuffix(occurrenceStartAt);
     if (anchor == null) {
-      // The isolated client can see no row under RLS. Leave the fallback booked.
+      // Leave the fallback booked if this lookup cannot supply an event.
       return const DepartureAlarmScheduleResult.skipped('event_not_found');
     }
     var event = anchor;
@@ -883,9 +984,6 @@ class DepartureAlarmService {
   }
 
   Future<bool> _isDepartureAcknowledged(EventModel event) async {
-    if (!isRecurringAlarmEvent(event)) {
-      return _acknowledgements.isAcknowledged(event.id);
-    }
     if (_acknowledgementStore == null) {
       try {
         final prefs = await SharedPreferences.getInstance();
@@ -893,6 +991,9 @@ class DepartureAlarmService {
       } catch (error) {
         debugPrint('Departure acknowledgement reload failed: $error');
       }
+    }
+    if (!isRecurringAlarmEvent(event)) {
+      return _acknowledgements.isAcknowledged(event.id);
     }
     return _acknowledgements.isAcknowledged(
       NotificationService.departureAcknowledgementKey(
@@ -1083,7 +1184,17 @@ class DepartureAlarmService {
 
   Future<DepartureAlarmMonitorResult> refreshUpcoming({
     String? userId,
+    bool background = false,
   }) async {
+    if (background) {
+      // A headless isolate has no account session. Only an authenticated app
+      // refresh may reconcile the collection or book alarms for new events.
+      const result = DepartureAlarmMonitorResult(
+        skippedReason: 'authentication_unavailable',
+      );
+      await _recordMonitorStatus(result);
+      return result;
+    }
     final resolvedUserId = userId ?? _currentSupabaseUserId();
     if (resolvedUserId == null || resolvedUserId.isEmpty) {
       const result = DepartureAlarmMonitorResult(skippedReason: 'signed_out');
@@ -1099,6 +1210,10 @@ class DepartureAlarmService {
     final now = _currentTime;
     final until = now.add(monitorLookAhead);
     final events = await _events.listEvents(userId: resolvedUserId);
+    await _cancelStalePreflights(
+      resolvedUserId,
+      (snapshot) => !_containsScheduledOccurrence(snapshot, events),
+    );
     final settings = await _loadSettings(resolvedUserId);
     final safetyMargin = Duration(
       minutes: _settingsSafetyMarginMinutes(settings?.departureSafetyMarginMin),
@@ -1201,6 +1316,7 @@ class DepartureAlarmService {
     required Duration safetyMargin,
     required MapTravelMode travelMode,
     bool checkUntilStart = false,
+    Future<bool> Function()? isPreflightCurrent,
   }) async {
     final departureAt = fallbackAt ?? notifyAt;
     final lead = Duration(minutes: travelMinutes.clamp(60, 180));
@@ -1231,44 +1347,79 @@ class DepartureAlarmService {
     }
 
     final injectedScheduler = _preflightScheduler;
-    if (injectedScheduler != null) {
-      return injectedScheduler(
-        event: event,
-        preflightAt: preflightAt,
-        safetyMargin: safetyMargin,
-        travelMode: travelMode,
-      );
-    }
-
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+    if (injectedScheduler == null &&
+        (kIsWeb || defaultTargetPlatform != TargetPlatform.android)) {
       return false;
     }
 
+    final key = eventAlarmKey(event, 'departure');
+    final snapshot = _DeparturePreflightSnapshot(
+      event: event,
+      checkAt: preflightAt,
+      departureAt: departureAt,
+      safetyMargin: safetyMargin,
+      travelMode: travelMode,
+    );
+    final encoded = snapshot.encoded;
+    String? previous;
+    var wroteSnapshot = false;
+    var scheduled = false;
     try {
-      final initialized = await AlarmService.ensureInitialized();
-      if (!initialized) {
+      if (injectedScheduler == null &&
+          !await AlarmService.ensureInitialized()) {
         return false;
       }
-      return await AndroidAlarmManager.oneShotAt(
-        preflightAt,
-        _stableAlarmId(eventAlarmKey(event, 'departure_preflight')),
-        _departureAlarmPreflightCallback,
-        rescheduleOnReboot: true,
-        exact: true,
-        allowWhileIdle: true,
-        wakeup: true,
-        params: <String, dynamic>{
-          'event_id': event.id,
-          'user_id': event.userId,
-          'fallback_at': departureAt.toIso8601String(),
-          if (isRecurringAlarmEvent(event))
-            'occurrence_start_at': event.startAt!.toIso8601String(),
-        },
-      );
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      if (isPreflightCurrent != null) {
+        if (!await isPreflightCurrent()) return false;
+      } else if (injectedScheduler == null &&
+          _currentSupabaseUserId() != event.userId) {
+        return false;
+      }
+      previous = prefs.getString('$_preflightPrefix$key');
+      wroteSnapshot = await prefs.setString('$_preflightPrefix$key', encoded);
+      if (!wroteSnapshot) return false;
+      scheduled = injectedScheduler != null
+          ? await injectedScheduler(
+              event: event,
+              preflightAt: preflightAt,
+              safetyMargin: safetyMargin,
+              travelMode: travelMode,
+            )
+          : await AndroidAlarmManager.oneShotAt(
+              preflightAt,
+              _stableAlarmId(eventAlarmKey(event, 'departure_preflight')),
+              _departureAlarmPreflightCallback,
+              rescheduleOnReboot: true,
+              exact: true,
+              allowWhileIdle: true,
+              wakeup: true,
+              params: <String, dynamic>{
+                'event_id': event.id,
+                'user_id': event.userId,
+                'scheduled_check_at': preflightAt.toIso8601String(),
+                if (isRecurringAlarmEvent(event))
+                  'occurrence_start_at': event.startAt!.toIso8601String(),
+              },
+            );
+      return scheduled;
     } catch (error, stackTrace) {
       debugPrint('Departure alarm preflight scheduling failed: $error');
       debugPrintStack(stackTrace: stackTrace);
       return false;
+    } finally {
+      if (wroteSnapshot && !scheduled) {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.reload();
+        if (prefs.getString('$_preflightPrefix$key') == encoded) {
+          if (previous == null) {
+            await prefs.remove('$_preflightPrefix$key');
+          } else {
+            await prefs.setString('$_preflightPrefix$key', previous);
+          }
+        }
+      }
     }
   }
 
@@ -1348,6 +1499,7 @@ class DepartureAlarmService {
     }
     final suffix = dateSuffix == null ? '' : ':$dateSuffix';
     final key = '$normalizedEventId:departure$suffix';
+    await invalidateDeparturePreflight(key);
     await _notifications.cancel(
       _notifications.notificationIdFor(key),
     );
@@ -1363,6 +1515,111 @@ class DepartureAlarmService {
     } catch (error) {
       debugPrint('Departure arrival cleanup failed: ${error.runtimeType}');
     }
+  }
+
+  static Future<void> invalidateDeparturePreflight(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('$_preflightPrefix$key');
+    } catch (error) {
+      debugPrint(
+          'Departure preflight invalidation failed: ${error.runtimeType}');
+    }
+  }
+
+  static Future<_DeparturePreflightSnapshot?> _readPreflightSnapshot(
+    String key,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      return _DeparturePreflightSnapshot.decode(
+        prefs.getString('$_preflightPrefix$key'),
+      );
+    } catch (error) {
+      debugPrint(
+          'Departure preflight snapshot read failed: ${error.runtimeType}');
+      return null;
+    }
+  }
+
+  Future<void> cancelDeparturePreflightsForUser(String userId) =>
+      _cancelStalePreflights(userId, (_) => true);
+
+  Future<void> cancelDeparturePreflightsForEvent(
+          String userId, String eventId) =>
+      _cancelStalePreflights(
+          userId, (snapshot) => snapshot.event.id == eventId);
+
+  Future<void> reconcileDeparturePreflightsForEvent(EventModel saved) =>
+      _cancelStalePreflights(saved.userId, (snapshot) {
+        final booked = snapshot.event;
+        if (booked.id == saved.id) {
+          return !_containsScheduledOccurrence(snapshot, [saved]);
+        }
+        final overriddenAt = saved.overriddenOccurrenceDate;
+        return isRecurringAlarmEvent(booked) &&
+            booked.id == saved.parentEventId &&
+            overriddenAt != null &&
+            planflowIsSameLocalDay(booked.startAt!, overriddenAt);
+      });
+
+  Future<void> _cancelStalePreflights(
+    String userId,
+    bool Function(_DeparturePreflightSnapshot) isStale,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      for (final key in prefs.getKeys()) {
+        if (!key.startsWith(_preflightPrefix)) continue;
+        final snapshot =
+            _DeparturePreflightSnapshot.decode(prefs.getString(key));
+        if (snapshot == null ||
+            snapshot.event.userId != userId ||
+            !isStale(snapshot)) {
+          continue;
+        }
+        final event = snapshot.event;
+        try {
+          await _cancelDepartureArtifacts(
+            event.id,
+            dateSuffix: isRecurringAlarmEvent(event)
+                ? eventAlarmDateSuffix(event.startAt!)
+                : null,
+          );
+        } catch (error) {
+          debugPrint(
+              'Departure preflight cancellation failed: ${error.runtimeType}');
+        }
+      }
+    } catch (error) {
+      debugPrint(
+          'Departure preflight reconciliation failed: ${error.runtimeType}');
+    }
+  }
+
+  bool _containsScheduledOccurrence(
+    _DeparturePreflightSnapshot snapshot,
+    List<EventModel> events,
+  ) {
+    final booked = snapshot.event;
+    final startAt = booked.startAt!;
+    if (!startAt.isAfter(_currentTime)) return false;
+    final related = events.where(
+        (event) => event.id == booked.id || event.parentEventId == booked.id);
+    final candidates = upcomingAlarmOccurrences(
+      related,
+      from: startAt.subtract(const Duration(seconds: 1)),
+      until: startAt.add(const Duration(seconds: 1)),
+    );
+    return candidates.any((event) =>
+        event.id == booked.id &&
+        event.startAt!.isAtSameMomentAs(startAt) &&
+        isRecurringAlarmEvent(event) == isRecurringAlarmEvent(booked) &&
+        event.locationLat == booked.locationLat &&
+        event.locationLng == booked.locationLng &&
+        event.location == booked.location);
   }
 
   Future<bool> _cancelDeparturePreflight(String key) =>
@@ -1637,6 +1894,28 @@ class DepartureAlarmService {
     return (earthRadius * 2 * math.asin(math.sqrt(a))).round();
   }
 
+  TravelTimeBufferEstimate _estimateFromFreshDistance({
+    required GeoPoint origin,
+    required double latitude,
+    required double longitude,
+    required MapTravelMode mode,
+  }) {
+    final km = _distanceMeters(
+            origin: origin, latitude: latitude, longitude: longitude) /
+        1000;
+    // Use the fresh origin even when every route provider is unavailable.
+    // Allow for indirect roads and, for transit, a short wait or transfer.
+    final transit = mode == MapTravelMode.transit;
+    final minutes = math.max(1, (km * 1.3 / (transit ? 20 : 30) * 60).ceil()) +
+        (transit ? 5 : 0);
+    return TravelTimeBufferEstimate(
+      buffer: Duration(minutes: minutes),
+      source: TravelTimeBufferSource.coordinates,
+      reason:
+          'Estimated from the distance between the fresh fix and the destination.',
+    );
+  }
+
   Future<void> _cacheLastOrigin(GeoPoint origin) async {
     final preferences = await SharedPreferences.getInstance();
     await preferences.setDouble(cachedOriginLatKey, origin.latitude);
@@ -1862,6 +2141,65 @@ class _FallbackSettingsRepository extends SettingsRepository {
   }
 }
 
+/// Only the booked occurrence and fields used to recompute its departure.
+class _DeparturePreflightSnapshot {
+  const _DeparturePreflightSnapshot({
+    required this.event,
+    required this.checkAt,
+    required this.departureAt,
+    required this.safetyMargin,
+    required this.travelMode,
+  });
+
+  final EventModel event;
+  final DateTime? checkAt;
+  final DateTime departureAt;
+  final Duration safetyMargin;
+  final MapTravelMode travelMode;
+
+  String get encoded => encode();
+
+  String encode({bool consumed = false}) => jsonEncode({
+        'id': event.id,
+        'user_id': event.userId,
+        'title': event.title,
+        'start_at': event.startAt!.toUtc().toIso8601String(),
+        'location': event.location,
+        'location_lat': event.locationLat,
+        'location_lng': event.locationLng,
+        'recurrence_rule': event.recurrenceRule,
+        'check_at': consumed ? null : checkAt?.toUtc().toIso8601String(),
+        'departure_at': departureAt.toUtc().toIso8601String(),
+        'safety_margin_micros': safetyMargin.inMicroseconds,
+        'travel_mode': travelMode.name,
+      });
+
+  static _DeparturePreflightSnapshot? decode(String? encoded) {
+    if (encoded == null) return null;
+    try {
+      final json = jsonDecode(encoded) as Map<String, dynamic>;
+      return _DeparturePreflightSnapshot(
+        event: EventModel.fromJson(json),
+        checkAt: json['check_at'] == null
+            ? null
+            : DateTime.parse(json['check_at'] as String),
+        departureAt: DateTime.parse(json['departure_at'] as String),
+        safetyMargin:
+            Duration(microseconds: json['safety_margin_micros'] as int),
+        travelMode: MapTravelMode.values.byName(json['travel_mode'] as String),
+      );
+    } on FormatException {
+      return null;
+    } on ArgumentError {
+      return null;
+    } on TypeError {
+      return null;
+    } on StateError {
+      return null;
+    }
+  }
+}
+
 @pragma('vm:entry-point')
 Future<void> _departureAlarmMonitorCallback() async {
   // 백그라운드 isolate: 진단 로그로 실행 시각과 cacheOnly 전략 추적
@@ -1872,25 +2210,14 @@ Future<void> _departureAlarmMonitorCallback() async {
   );
   Duration? scheduledInterval;
   try {
-    if (!AppEnv.isSupabaseReady && AppEnv.hasValidSupabaseConfig) {
-      await Supabase.initialize(
-        url: AppEnv.supabaseUrl,
-        anonKey: AppEnv.supabaseAnonKey,
-        authOptions: buildPlanFlowAuthOptions(
-          supabaseUrl: AppEnv.supabaseUrl,
-          detectSessionInUri: false,
-          autoRefreshToken: false,
-          isolateMode: true,
-        ),
-      );
-      AppEnv.markSupabaseInitialized();
-    }
-    final refreshResult = await const DepartureAlarmService().refreshUpcoming();
+    final refreshResult =
+        await const DepartureAlarmService().refreshUpcoming(background: true);
     scheduledInterval = refreshResult.nextMonitorInterval;
     DiagLogger.log(
       'DepartureMonitor',
       'monitorCallback 완료 scheduled=${refreshResult.scheduled} '
           'skipped=${refreshResult.skipped} '
+          'reason=${refreshResult.skippedReason ?? '-'} '
           'nextInterval=${scheduledInterval?.inMinutes ?? 30}min',
     );
   } catch (error, stackTrace) {
@@ -1908,40 +2235,29 @@ Future<void> _departureAlarmPreflightCallback(
   int id,
   Map<String, dynamic> params,
 ) async {
-  const service = DepartureAlarmService();
+  final service = DepartureAlarmService(
+    notificationService: NotificationService(allowPermissionRequests: false),
+  );
   var delegatedCleanup = false;
   try {
-    if (!AppEnv.isSupabaseReady && AppEnv.hasValidSupabaseConfig) {
-      await Supabase.initialize(
-        url: AppEnv.supabaseUrl,
-        anonKey: AppEnv.supabaseAnonKey,
-        authOptions: buildPlanFlowAuthOptions(
-          supabaseUrl: AppEnv.supabaseUrl,
-          detectSessionInUri: false,
-          autoRefreshToken: false,
-          isolateMode: true,
-        ),
-      );
-      AppEnv.markSupabaseInitialized();
-    }
-
     final eventId = params['event_id'] as String?;
     final userId = params['user_id'] as String?;
     if (eventId == null || eventId.trim().isEmpty) {
-      await const DepartureAlarmService().refreshUpcoming(userId: userId);
+      await service.refreshUpcoming(background: true);
       return;
     }
     final occurrenceStartAt =
         DateTime.tryParse(params['occurrence_start_at'] as String? ?? '');
-    final fallbackAt =
-        DateTime.tryParse(params['fallback_at'] as String? ?? '');
+    final scheduledCheckAt =
+        DateTime.tryParse(params['scheduled_check_at'] as String? ?? '');
     delegatedCleanup = true;
     final result = await service.runPreflightForEvent(
       eventId,
       userId: userId,
       occurrenceStartAt: occurrenceStartAt,
-      fallbackAt: fallbackAt,
       alarmId: id,
+      background: true,
+      scheduledCheckAt: scheduledCheckAt,
     );
     await _recordPreflightRun(eventId: eventId, result: result);
   } catch (error, stackTrace) {

@@ -13,6 +13,7 @@ import '../core/env.dart';
 import '../core/log_text.dart';
 import '../core/supabase_auth_options.dart';
 import 'activity_tracking_service.dart';
+import 'departure_alarm_service.dart';
 import 'oauth_callback_handler.dart';
 
 /// iOS 네이티브 Apple 로그인에서 사용자가 시트를 취소한 경우.
@@ -502,10 +503,18 @@ class AuthService implements AuthSessionClient {
   }
 
   @override
-  Future<void> signOut() {
-    return PlanFlowAuthLocalStorage.runWithSessionRemovalAllowed(
-      _client.auth.signOut,
-    );
+  Future<void> signOut() async {
+    final userId = _client.auth.currentUser?.id;
+    try {
+      await PlanFlowAuthLocalStorage.runWithSessionRemovalAllowed(
+        _client.auth.signOut,
+      );
+    } finally {
+      if (userId != null && _client.auth.currentUser?.id != userId) {
+        await const DepartureAlarmService()
+            .cancelDeparturePreflightsForUser(userId);
+      }
+    }
   }
 
   /// Edge Function `delete-account`를 호출해 회원 탈퇴를 처리한다.
@@ -569,6 +578,8 @@ class AuthService implements AuthSessionClient {
       final result = DeleteAccountResult.fromJson(data);
 
       if (result.success) {
+        await const DepartureAlarmService()
+            .cancelDeparturePreflightsForUser(currentUser.id);
         try {
           await _client.auth.signOut();
         } catch (_) {

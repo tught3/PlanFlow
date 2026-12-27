@@ -674,6 +674,7 @@ class ManualEventSideEffectService {
                 event,
                 rescheduleMonitor: false,
                 safetyMarginOverride: departureSafetyMargin,
+                travelModeOverride: _travelModeFromSettings(travelMode),
                 cacheOnlyLocation: cacheOnlyLocation,
               );
               DiagLogger.log(

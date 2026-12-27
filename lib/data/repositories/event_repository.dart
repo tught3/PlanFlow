@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/local_time.dart';
 import '../../core/recurrence_expansion.dart' show expandRecurringEvent;
 import '../../onboarding/real_ui_guide/guide_contract.dart';
+import '../../services/departure_alarm_service.dart';
 import '../models/event_model.dart';
 
 /// Orders background work for a tutorial event while its routes change.
@@ -628,7 +629,7 @@ class SupabaseEventRepository extends EventRepository {
     if (rows.length != 1) {
       throw StateError('Expected one row from the scoped event time update.');
     }
-    return EventModel.fromJson(_rowAsJson(rows.single));
+    return _reconcileDeparturePreflights(rows.single);
   }
 
   /// Fill coordinates for an unresolved place without rewriting other fields
@@ -798,6 +799,9 @@ class SupabaseEventRepository extends EventRepository {
 
     final response = await _insertEvent(event);
 
+    if (event.parentEventId != null) {
+      return _reconcileDeparturePreflights(response);
+    }
     return EventModel.fromJson(_rowAsJson(response));
   }
 
@@ -827,6 +831,9 @@ class SupabaseEventRepository extends EventRepository {
     if (response is! Map) {
       throw StateError('일정 생성/그룹 공유 응답 형식이 올바르지 않습니다.');
     }
+    if (event.parentEventId != null) {
+      return _reconcileDeparturePreflights(response);
+    }
     return EventModel.fromJson(_rowAsJson(response));
   }
 
@@ -855,7 +862,7 @@ class SupabaseEventRepository extends EventRepository {
     if (response is! Map) {
       throw StateError('일정 수정/그룹 공유 응답 형식이 올바르지 않습니다.');
     }
-    return EventModel.fromJson(_rowAsJson(response));
+    return _reconcileDeparturePreflights(response);
   }
 
   @override
@@ -881,7 +888,7 @@ class SupabaseEventRepository extends EventRepository {
       throw StateError('Event not found for the current user.');
     }
 
-    return EventModel.fromJson(_rowAsJson(response));
+    return _reconcileDeparturePreflights(response);
   }
 
   /// 저장 요청에 좌표 쌍이 없고 저장된 쌍이 유효하며 장소 텍스트가 같을 때만
@@ -980,7 +987,7 @@ class SupabaseEventRepository extends EventRepository {
 
     final response = await _upsertEventRow(event);
 
-    return EventModel.fromJson(_rowAsJson(response));
+    return _reconcileDeparturePreflights(response);
   }
 
   @override
@@ -1053,6 +1060,15 @@ class SupabaseEventRepository extends EventRepository {
         .delete()
         .eq('id', eventId)
         .eq('user_id', resolvedUserId);
+    await const DepartureAlarmService()
+        .cancelDeparturePreflightsForEvent(resolvedUserId, eventId);
+  }
+
+  Future<EventModel> _reconcileDeparturePreflights(Object? row) async {
+    final saved = EventModel.fromJson(_rowAsJson(row));
+    await const DepartureAlarmService()
+        .reconcileDeparturePreflightsForEvent(saved);
+    return saved;
   }
 
   String _resolveCurrentUserId() {

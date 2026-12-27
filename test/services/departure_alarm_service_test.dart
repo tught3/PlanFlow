@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -930,28 +932,40 @@ void main() {
     late _FakeEventRepository events;
     late _FakeNotificationService notifications;
     late _FakeDeparturePreflightScheduler preflight;
+    late _FakeTravelTimeBufferService travelTime;
     late List<int> cancelledPreflightIds;
     late DepartureAlarmService service;
     late GeoPoint? origin;
+    Completer<GeoPoint?>? freshLocation;
+    Completer<void>? freshLocationRequested;
 
     setUp(() {
       AppEnv.markSupabaseInitialized();
       now = initialTime;
       origin = const GeoPoint(latitude: 37.5, longitude: 127);
+      freshLocation = null;
+      freshLocationRequested = null;
       events = _FakeEventRepository(events: [event]);
       notifications = _FakeNotificationService(blockCritical: true);
       preflight = _FakeDeparturePreflightScheduler();
+      travelTime = _FakeTravelTimeBufferService(
+        routeEstimate: const TravelTimeBufferEstimate(
+          buffer: Duration(minutes: 30),
+          source: TravelTimeBufferSource.tmap,
+          reason: 'test',
+        ),
+      );
       cancelledPreflightIds = [];
       service = DepartureAlarmService(
         eventRepository: events,
         currentLocationProvider: () async => origin,
-        travelTimeBufferService: _FakeTravelTimeBufferService(
-          routeEstimate: const TravelTimeBufferEstimate(
-            buffer: Duration(minutes: 30),
-            source: TravelTimeBufferSource.coordinates,
-            reason: 'test',
-          ),
-        ),
+        freshCurrentLocationProvider: () {
+          final pending = freshLocation;
+          if (pending == null) return Future.value(origin);
+          freshLocationRequested!.complete();
+          return pending.future;
+        },
+        travelTimeBufferService: travelTime,
         notificationService: notifications,
         preflightScheduler: preflight.call,
         preflightCanceller: (id) async {
@@ -979,6 +993,230 @@ void main() {
       expect(notifications.departureNotifyAts, [booked.notifyAt]);
       expect(notifications.payloads, hasLength(1));
     });
+
+    test('background preflight recalculates when RLS returns no event',
+        () async {
+      final booked = await service.scheduleForEvent(
+        event,
+        rescheduleMonitor: false,
+        safetyMarginOverride: const Duration(minutes: 30),
+        travelModeOverride: MapTravelMode.transit,
+      );
+      final checkAt = preflight.preflightTimes.single;
+      now = checkAt;
+      events.events.clear();
+      origin = const GeoPoint(latitude: 37.4, longitude: 127.1);
+      travelTime.routeEstimate = const TravelTimeBufferEstimate(
+        buffer: Duration(minutes: 20),
+        source: TravelTimeBufferSource.tmap,
+        reason: 'closer origin',
+      );
+
+      final result = await service.runPreflightForEvent(
+        event.id,
+        userId: event.userId,
+        fallbackAt: booked.notifyAt,
+        background: true,
+        scheduledCheckAt: checkAt,
+      );
+
+      expect(result.isScheduled, isTrue, reason: result.skippedReason);
+      expect(
+          result.notifyAt, booked.notifyAt!.add(const Duration(minutes: 10)));
+      expect(travelTime.lastOriginLat, origin!.latitude);
+      expect(preflight.safetyMargins.last, const Duration(minutes: 30));
+      expect(preflight.travelModes.last, MapTravelMode.transit);
+    });
+
+    test('background preflight uses the expanded recurring occurrence',
+        () async {
+      final recurring = event.copyWith(
+        startAt: event.startAt!.subtract(const Duration(days: 1)),
+        recurrenceRule: 'FREQ=DAILY',
+      );
+      final occurrence = upcomingAlarmOccurrences(
+        [recurring],
+        from: now,
+        until: now.add(const Duration(hours: 12)),
+      ).single;
+      final booked =
+          await service.scheduleForEvent(occurrence, rescheduleMonitor: false);
+      now = preflight.preflightTimes.single;
+      events.events.clear();
+      final result = await service.runPreflightForEvent(
+        occurrence.id,
+        userId: occurrence.userId,
+        occurrenceStartAt: occurrence.startAt,
+        fallbackAt: booked.notifyAt,
+        background: true,
+        scheduledCheckAt: now,
+      );
+      expect(result.notifyAt, booked.notifyAt);
+      expect(notifications.departureIds.toSet(), {
+        notifications.notificationIdFor(eventAlarmKey(occurrence, 'departure')),
+      });
+    });
+
+    test('detached occurrence invalidates only the replaced parent day',
+        () async {
+      final recurring = event.copyWith(recurrenceRule: 'FREQ=DAILY');
+      final occurrences = upcomingAlarmOccurrences(
+        [recurring],
+        from: now,
+        until: now.add(const Duration(days: 2)),
+      );
+      for (final occurrence in occurrences) {
+        await service.scheduleForEvent(occurrence, rescheduleMonitor: false);
+      }
+      final first = occurrences.first;
+      await service.reconcileDeparturePreflightsForEvent(EventModel(
+        id: 'detached',
+        userId: first.userId,
+        title: first.title,
+        parentEventId: first.id,
+        overriddenOccurrenceDate: first.startAt,
+        startAt: first.startAt!.add(const Duration(hours: 1)),
+      ));
+      expect(notifications.pendingIds, {
+        notifications
+            .notificationIdFor(eventAlarmKey(occurrences.last, 'departure')),
+      });
+    });
+
+    test(
+        'background preflight cannot rebook after a change during the location request',
+        () async {
+      await service.scheduleForEvent(event, rescheduleMonitor: false);
+      now = preflight.preflightTimes.single;
+      freshLocation = Completer<GeoPoint?>();
+      freshLocationRequested = Completer<void>();
+      final running = service.runPreflightForEvent(
+        event.id,
+        userId: event.userId,
+        background: true,
+        scheduledCheckAt: now,
+      );
+      await freshLocationRequested!.future;
+      await service.reconcileDeparturePreflightsForEvent(
+          event.copyWith(locationLat: 38));
+      freshLocation!.complete(origin);
+      expect((await running).skippedReason, 'stale_preflight');
+      expect(notifications.pendingIds, isEmpty);
+      expect(notifications.departureNotifyAts, hasLength(1));
+    });
+
+    test(
+        'background preflight falls back to the fresh distance without a route',
+        () async {
+      final booked =
+          await service.scheduleForEvent(event, rescheduleMonitor: false);
+      now = preflight.preflightTimes.single;
+      events.events.clear();
+      origin = const GeoPoint(latitude: 38.0, longitude: 127.11);
+      travelTime.routeEstimate = const TravelTimeBufferEstimate(
+        buffer: Duration(minutes: 30),
+        source: TravelTimeBufferSource.coordinates,
+        reason: 'destination-only estimate',
+      );
+      final result = await service.runPreflightForEvent(
+        event.id,
+        userId: event.userId,
+        fallbackAt: booked.notifyAt,
+        background: true,
+        scheduledCheckAt: now,
+      );
+      expect(result.travelMinutes, greaterThan(60));
+      expect(result.notifyAt, now.add(const Duration(seconds: 3)));
+      expect(notifications.bodies.last, contains('늦을 수 있어요.'));
+    });
+
+    test('last background check with location off updates the booked body',
+        () async {
+      final booked =
+          await service.scheduleForEvent(event, rescheduleMonitor: false);
+      origin = null;
+      events.events.clear();
+      for (var check = 0; check < 3; check++) {
+        now = preflight.preflightTimes.last;
+        final result = await service.runPreflightForEvent(
+          event.id,
+          userId: event.userId,
+          fallbackAt: booked.notifyAt,
+          background: true,
+          scheduledCheckAt: now,
+        );
+        expect(result.notifyAt, booked.notifyAt, reason: result.skippedReason);
+      }
+      expect(
+          notifications.departureNotifyAts, [booked.notifyAt, booked.notifyAt]);
+      expect(notifications.bodies.last, contains('현재 위치를 확인하지 못한 예상 시간입니다.'));
+      await service.cancelDeparturePreflightsForUser(event.userId);
+      expect(notifications.pendingIds, isEmpty);
+    });
+
+    test('background monitor and missing snapshot leave the booked fallback',
+        () async {
+      final booked =
+          await service.scheduleForEvent(event, rescheduleMonitor: false);
+      now = preflight.preflightTimes.single;
+      SharedPreferences.setMockInitialValues({});
+      events.events.clear();
+      final monitor =
+          await service.refreshUpcoming(userId: event.userId, background: true);
+      final result = await service.runPreflightForEvent(
+        event.id,
+        userId: event.userId,
+        fallbackAt: booked.notifyAt,
+        background: true,
+        scheduledCheckAt: now,
+      );
+      expect(monitor.skippedReason, 'authentication_unavailable');
+      expect(result.skippedReason, 'event_not_found');
+      expect(notifications.cancelledNotificationIds, isEmpty);
+      expect(notifications.departureNotifyAts, [booked.notifyAt]);
+    });
+
+    for (final change in [
+      'delete',
+      'time',
+      'destination',
+      'logout',
+      'acknowledgement'
+    ]) {
+      test('background preflight cannot revive a departure after $change',
+          () async {
+        final booked =
+            await service.scheduleForEvent(event, rescheduleMonitor: false);
+        now = preflight.preflightTimes.single;
+        switch (change) {
+          case 'delete':
+            await service.cancelDeparturePreflightsForEvent(
+                event.userId, event.id);
+          case 'time':
+            await service.reconcileDeparturePreflightsForEvent(
+              event.copyWith(
+                  startAt: event.startAt!.add(const Duration(hours: 1))),
+            );
+          case 'destination':
+            await service.reconcileDeparturePreflightsForEvent(
+                event.copyWith(locationLat: 38));
+          case 'logout':
+            await service.cancelDeparturePreflightsForUser(event.userId);
+          case 'acknowledgement':
+            await service.acknowledgeDeparture(event.id);
+        }
+        final result = await service.runPreflightForEvent(
+          event.id,
+          userId: event.userId,
+          fallbackAt: booked.notifyAt,
+          background: true,
+          scheduledCheckAt: now,
+        );
+        expect(result.isScheduled, isFalse);
+        expect(notifications.departureNotifyAts, [booked.notifyAt]);
+        expect(notifications.pendingIds, isEmpty);
+      });
+    }
 
     for (final missingOrigin in [false, true]) {
       test(

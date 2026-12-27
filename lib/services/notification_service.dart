@@ -16,6 +16,7 @@ import '../data/repositories/event_repository.dart';
 import 'critical_alarm_acknowledgement_store.dart';
 import 'critical_alarm_preflight_service.dart';
 import 'departure_acknowledgement_store.dart';
+import 'departure_alarm_service.dart';
 import 'launch_signal_ledger.dart';
 import 'naver_ics_reminder_policy.dart';
 
@@ -872,6 +873,9 @@ class NotificationService {
     final now = DateTime.now();
     for (final kind in ['push', 'critical', 'departure']) {
       for (final key in eventAlarmCancellationKeys('$eventId:$kind', now)) {
+        if (kind == 'departure') {
+          await DepartureAlarmService.invalidateDeparturePreflight(key);
+        }
         await cancel(notificationIdFor(key));
       }
     }
@@ -978,6 +982,7 @@ class NotificationService {
       cancelDepartureSlot(occurrence.alarmKey(eventId, 'departure'));
 
   Future<void> cancelDepartureSlot(String key) async {
+    await DepartureAlarmService.invalidateDeparturePreflight(key);
     await cancel(notificationIdFor(key));
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       return;
