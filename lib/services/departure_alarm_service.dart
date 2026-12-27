@@ -1573,11 +1573,14 @@ class DepartureAlarmService {
       await prefs.reload();
       for (final key in prefs.getKeys()) {
         if (!key.startsWith(_preflightPrefix)) continue;
+        final value = prefs.get(key);
         final snapshot =
-            _DeparturePreflightSnapshot.decode(prefs.getString(key));
-        if (snapshot == null ||
-            snapshot.event.userId != userId ||
-            !isStale(snapshot)) {
+            value is String ? _DeparturePreflightSnapshot.decode(value) : null;
+        if (snapshot == null) {
+          await prefs.remove(key);
+          continue;
+        }
+        if (snapshot.event.userId != userId || !isStale(snapshot)) {
           continue;
         }
         final event = snapshot.event;

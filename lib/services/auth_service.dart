@@ -65,7 +65,28 @@ class AuthService implements AuthSessionClient {
   User? get currentUser => _client.auth.currentUser;
 
   @override
-  Stream<AuthState> get authStateChanges => _client.auth.onAuthStateChange;
+  Stream<AuthState> get authStateChanges {
+    var activeUserId = currentSession?.user.id;
+    return _client.auth.onAuthStateChange.asyncMap<AuthState>((state) {
+      final nextUserId = state.session?.user.id;
+      final signedOut = state.event == AuthChangeEvent.signedOut;
+      if (nextUserId == null && !signedOut) return state;
+
+      final previousUserId = activeUserId;
+      activeUserId = nextUserId;
+      // Explicit signOut already awaits cleanup for its captured user.
+      final explicitSignOut =
+          signedOut && PlanFlowAuthLocalStorage.isSessionRemovalAllowed;
+      if (previousUserId != null &&
+          previousUserId != nextUserId &&
+          !explicitSignOut) {
+        return const DepartureAlarmService()
+            .cancelDeparturePreflightsForUser(previousUserId)
+            .then((_) => state);
+      }
+      return state;
+    });
+  }
 
   @override
   Future<void> refreshSession() async {

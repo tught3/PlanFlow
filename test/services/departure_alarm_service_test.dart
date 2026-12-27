@@ -1154,6 +1154,22 @@ void main() {
       expect(notifications.pendingIds, isEmpty);
     });
 
+    test('preflight cleanup removes unreadable snapshot keys', () async {
+      const corruptKey = 'departure_alarm:preflight:corrupt:departure';
+      const wrongTypeKey = 'departure_alarm:preflight:wrong-type:departure';
+      const unrelatedKey = 'unrelated:departure';
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(corruptKey, '{invalid');
+      await prefs.setInt(wrongTypeKey, 42);
+      await prefs.setString(unrelatedKey, '{invalid');
+
+      await service.cancelDeparturePreflightsForUser(event.userId);
+
+      expect(prefs.containsKey(corruptKey), isFalse);
+      expect(prefs.containsKey(wrongTypeKey), isFalse);
+      expect(prefs.containsKey(unrelatedKey), isTrue);
+    });
+
     test('background monitor and missing snapshot leave the booked fallback',
         () async {
       final booked =
