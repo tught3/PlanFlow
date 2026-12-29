@@ -208,6 +208,8 @@ Future<void> _tearDownConfirmScreenTestEnvironment() async {
   ScheduleParseEntitlementService.instance.delegateForTest = null;
 }
 
+const _dec29FixtureYear = 2026;
+
 void main() {
   setUp(_installConfirmScreenTestEnvironment);
   tearDown(_tearDownConfirmScreenTestEnvironment);
@@ -919,6 +921,40 @@ void main() {
     expect(find.byKey(const ValueKey('retry-ai-parse')), findsNothing);
     final titleField = _textFieldWithLabel('제목');
     expect(tester.widget<TextFormField>(titleField).controller?.text, '재시도 제목');
+  });
+
+  testWidgets('Dec 29 confirmation retains the spoken January date',
+      (tester) async {
+    final repository = _FakeEventRepository();
+    final stale = DateTime(_dec29FixtureYear, 1, 3, 14);
+    await tester.pumpWidget(
+      _testApp(
+        ConfirmScreen(
+          userId: 'user-1',
+          parsedSchedule: _parsedSchedule(
+            startAt: stale,
+            endAt: stale.add(const Duration(hours: 1)),
+            rawText: '1월3일 오후 2시 회의 일정으로 저장',
+          ),
+          nowProvider: () => DateTime(_dec29FixtureYear, 12, 29, 12),
+          backend: _FakeConfirmBackend(),
+          eventRepository: repository,
+          notificationService: _FakeNotificationService(),
+          homeWidgetService: _FakeHomeWidgetService(),
+          locationLookupService: _EmptyLocationLookupService(),
+          permissionService: _DeniedPermissionService(),
+        ),
+      ),
+    );
+    await tester.ensureVisible(find.text('일정 저장'));
+    await tester.tap(find.text('일정 저장'));
+    for (var i = 0; i < 30 && repository.createdEvents.isEmpty; i += 1) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(
+      planflowLocal(repository.createdEvents.single.startAt!),
+      DateTime(_dec29FixtureYear + 1, 1, 3, 14),
+    );
   });
 
   testWidgets('ConfirmScreen stores Korean wall time as UTC once',

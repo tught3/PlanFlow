@@ -16,6 +16,8 @@ import 'package:planflow/services/voice_text_cleanup_service.dart';
 const String _proxyEndpoint =
     'https://xqvvfnvmytjlblcngipn.supabase.co/functions/v1/openai-proxy';
 
+const _dec29FixtureYear = 2026;
+
 void main() {
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -1259,6 +1261,47 @@ void main() {
           DateTime(2027, 1, 2, 13));
       expect(service.inferStartAtFromRawText('내년 12월20일 오후1시에 일정'),
           DateTime(2027, 12, 20, 13));
+    });
+
+    test('Dec 29 local GPT inference agrees for timed and untimed dates', () {
+      final service = GptService(now: () => DateTime(_dec29FixtureYear, 12, 29, 12));
+      expect(service.inferStartAtFromRawText('1월3일 무슨 일정'),
+          DateTime(_dec29FixtureYear + 1, 1, 3, 9));
+      expect(service.inferStartAtFromRawText('1월3일 오후 2시 회의'),
+          DateTime(_dec29FixtureYear + 1, 1, 3, 14));
+      expect(service.inferStartAtFromRawText('1월3일 오후 2시 무슨 일정 있었어'),
+          DateTime(_dec29FixtureYear, 1, 3, 14));
+    });
+
+    test('Dec 29 GPT response keeps its hour on the spoken January date',
+        () async {
+      final client = MockClient((request) async => http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {
+                    'content': jsonEncode({
+                      'title': '회의',
+                      'start_at': '2026-12-29T20:00:00',
+                      'end_at': '2026-12-29T21:00:00',
+                    }),
+                  },
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          ));
+      final service = GptService(
+        client: client,
+        endpoint: Uri.parse(_proxyEndpoint),
+        now: () => DateTime(_dec29FixtureYear, 12, 29, 12),
+      );
+      final result = await service.parseSchedule('1월3일 8시 회의 일정으로 저장');
+      expect(DateTime.parse(result['start_at'] as String),
+          DateTime(_dec29FixtureYear + 1, 1, 3, 20));
+      expect(DateTime.parse(result['end_at'] as String),
+          DateTime(_dec29FixtureYear + 1, 1, 3, 21));
     });
 
     test('public local inference handles relative hour offsets', () {

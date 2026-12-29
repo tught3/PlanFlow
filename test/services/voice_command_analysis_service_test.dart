@@ -12,6 +12,8 @@ import 'package:planflow/services/voice_text_cleanup_service.dart';
 const String _proxyEndpoint =
     'https://xqvvfnvmytjlblcngipn.supabase.co/functions/v1/openai-proxy';
 
+const _dec29FixtureYear = 2026;
+
 void main() {
   group('VoiceCommandAnalysisService', () {
     const sessionValue = 'fixture-user-access';
@@ -792,6 +794,59 @@ void main() {
       );
       expect(ambiguousLookupResult.method, VoiceCommandAnalysisMethod.local);
       expect(ambiguousLookupResult.intent, VoiceCommandIntent.choose);
+    });
+
+    test('Dec 29 local analysis reads January as next year and a query',
+        () async {
+      final service = VoiceCommandAnalysisService(
+        endpoint: Uri.parse(_proxyEndpoint),
+        now: () => DateTime(_dec29FixtureYear, 12, 29, 12),
+        maxAiRequests: 0,
+      );
+      final result = await service.analyze(
+        '1월3일 무슨 일정',
+        stage: VoiceCommandAnalysisStage.complete,
+      );
+      expect(result.intent, VoiceCommandIntent.query);
+      expect(DateTime.parse(result.scheduleFields['start_at'] as String),
+          DateTime(_dec29FixtureYear + 1, 1, 3));
+    });
+
+    test('Dec 29 AI analysis cannot replace a January query with a draft',
+        () async {
+      final client = MockClient((request) async => http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {
+                    'content': jsonEncode({
+                      'normalized_text': '오늘 미팅',
+                      'intent': 'add',
+                      'schedule_fields': {
+                        'title': '미팅',
+                        'start_at': '2026-12-29T12:00:00.000',
+                      },
+                    }),
+                  },
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          ));
+      final service = VoiceCommandAnalysisService(
+        client: client,
+        endpoint: Uri.parse(_proxyEndpoint),
+        now: () => DateTime(_dec29FixtureYear, 12, 29, 12),
+      );
+      final result = await service.analyze(
+        '1월3일 무슨 일정',
+        stage: VoiceCommandAnalysisStage.complete,
+      );
+      expect(result.method, VoiceCommandAnalysisMethod.ai);
+      expect(result.intent, VoiceCommandIntent.query);
+      expect(DateTime.parse(result.scheduleFields['start_at'] as String),
+          DateTime(_dec29FixtureYear + 1, 1, 3));
     });
 
     test('local date range wins over default one-hour end time', () async {

@@ -8,6 +8,7 @@ import '../../core/constants.dart';
 import '../../core/event_edit_route_payload.dart';
 import '../../core/env.dart';
 import '../../core/korean_clock_time.dart';
+import '../../core/korean_calendar_date.dart';
 import '../../core/local_time.dart';
 import '../../core/recurrence_expansion.dart';
 import '../../core/theme.dart';
@@ -846,36 +847,35 @@ class _VoiceActionScreenState extends State<VoiceActionScreen>
   }
 
   _DateRange? _absoluteDateRangeInText(String text) {
-    final normalized = text.replaceAll(RegExp(r'\s+'), ' ');
-    final match = RegExp(
-      r'(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일',
-    ).firstMatch(normalized);
-    if (match == null) {
-      return null;
-    }
-    final now = planflowLocal(planflowNow());
-    final year = int.tryParse(match.group(1) ?? '') ?? now.year;
-    final month = int.tryParse(match.group(2) ?? '');
-    final day = int.tryParse(match.group(3) ?? '');
-    if (month == null || day == null) {
-      return null;
-    }
-    final start = DateTime(year, month, day);
-    if (start.year != year || start.month != month || start.day != day) {
-      return null;
-    }
-    return _DateRange(start, start.add(const Duration(days: 1)));
+    final start = resolveKoreanMonthDay(
+      koreanMonthDayPattern.firstMatch(text),
+      planflowNow(),
+    );
+    return start == null
+        ? null
+        : _DateRange(start, DateTime(start.year, start.month, start.day + 1));
   }
 
   _DateRange? _firstDateRangeInText(String text) {
     final normalized = text.replaceAll(RegExp(r'\s+'), ' ');
-    final now = DateTime.now();
+    final now = planflowNow();
     final today = DateTime(now.year, now.month, now.day);
     final matches = RegExp(
-      r'((?:이번|다음)\s*주\s*)?[월화수목금토일]요일|오늘|내일|모레|글피|(?:\d{4}\s*년\s*)?\d{1,2}\s*월\s*\d{1,2}\s*일',
+      r'((?:이번|다음)\s*주\s*)?[월화수목금토일]요일|오늘|내일|모레|글피|'
+      '${koreanMonthDayPattern.pattern}',
     ).allMatches(normalized).toList(growable: false);
     if (matches.isEmpty) {
       return null;
+    }
+    final absoluteMatch = koreanMonthDayPattern.firstMatch(normalized);
+    final absolute = absoluteMatch?.start == matches.first.start
+        ? resolveKoreanMonthDay(absoluteMatch, now)
+        : null;
+    if (absolute != null) {
+      return _DateRange(
+        absolute,
+        DateTime(absolute.year, absolute.month, absolute.day + 1),
+      );
     }
     final first = matches.first.group(0) ?? '';
     final inferred =

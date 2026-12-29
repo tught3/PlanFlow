@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/env.dart';
 import '../core/event_metadata.dart';
+import '../core/korean_calendar_date.dart';
 import '../core/local_time.dart';
 import 'gpt_service.dart';
 import 'remote_config_service.dart';
@@ -436,8 +437,11 @@ class VoiceCommandAnalysisService {
       parsed['normalized_text']?.toString(),
       fallback.cleanedText,
     );
-    final intent =
-        _parseIntent(parsed['intent']?.toString()) ?? fallback.intent;
+    // Final input routing uses the original text for explicit queries.
+    final intent = _router.resolveIntent(cleanup.originalText) ==
+            VoiceCommandRouteIntent.query
+        ? VoiceCommandIntent.query
+        : _parseIntent(parsed['intent']?.toString()) ?? fallback.intent;
     final uncertainFields = _normalizeStringList(parsed['uncertain_fields']);
     final requestedChanges = _normalizeStringList(parsed['requested_changes']);
     final scheduleFields = _buildScheduleFieldsFromResponse(
@@ -549,11 +553,35 @@ class VoiceCommandAnalysisService {
   }) {
     final source = fields ?? <String, dynamic>{};
     final gpt = GptService(now: _now);
-    final localDateRange = _voiceScheduleStructureService.extractDateRange(
-          normalizedText,
-          now: _now(),
-        ) ??
-        _voiceScheduleStructureService.extractDateRange(rawText, now: _now());
+    final now = _now();
+    final rawDateRange =
+        _voiceScheduleStructureService.extractDateRange(rawText, now: now);
+    final timedCalendarStart =
+        rawDateRange == null && koreanMonthDayPattern.hasMatch(rawText)
+            ? gpt.inferStartAtFromRawText(rawText)
+            : null;
+    final localDateRange = rawDateRange ??
+        (timedCalendarStart == null
+            ? _voiceScheduleStructureService.extractDateRange(
+                normalizedText,
+                now: now,
+              )
+            : null);
+    var parsedStartAt = _parseDateTime(source['start_at']);
+    var parsedEndAt = _normalizeDateTime(source['end_at']);
+    if (timedCalendarStart != null &&
+        parsedStartAt != null &&
+        !planflowIsSameLocalDay(parsedStartAt, timedCalendarStart)) {
+      final originalStartAt = planflowLocal(parsedStartAt);
+      parsedStartAt = originalStartAt.copyWith(
+        year: timedCalendarStart.year,
+        month: timedCalendarStart.month,
+        day: timedCalendarStart.day,
+      );
+      if (parsedEndAt != null) {
+        parsedEndAt = parsedStartAt.add(parsedEndAt.difference(originalStartAt));
+      }
+    }
     final relativeCue = RegExp(
             r'(?:내년|작년|올해|금년|지난해)\s*\d{1,2}\s*월|(?:이번\s*주|다음\s*주|다다음\s*주)\s*[월화수목금토일]요일')
         .hasMatch(rawText);
@@ -561,7 +589,8 @@ class VoiceCommandAnalysisService {
         relativeCue ? gpt.inferStartAtFromRawText(rawText) : null;
     final inferredStartAt = localDateRange?.startAt ??
         relativeStartAt ??
-        _parseDateTime(source['start_at']) ??
+        parsedStartAt ??
+        timedCalendarStart ??
         fallbackStartAt ??
         gpt.inferStartAtFromRawText(normalizedText) ??
         gpt.inferStartAtFromRawText(rawText) ??
@@ -628,8 +657,7 @@ class VoiceCommandAnalysisService {
       'title': title.isEmpty ? titleSource : title,
       'date': source['date'],
       'start_at': inferredStartAt?.toIso8601String(),
-      'end_at': (localDateRange?.endAt ?? _normalizeDateTime(source['end_at']))
-          ?.toIso8601String(),
+      'end_at': (localDateRange?.endAt ?? parsedEndAt)?.toIso8601String(),
       'location': inferredLocation == null
           ? null
           : _normalizeSpacingForSchedule(inferredLocation),

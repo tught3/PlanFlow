@@ -63,6 +63,8 @@ class _CountingVoiceCommandRouter extends VoiceCommandRouter {
   }
 }
 
+const _dec29FixtureYear = 2026;
+
 void main() {
   group('pending destructive voice actions', () {
     VoiceConversationController makeController({
@@ -1991,6 +1993,28 @@ void main() {
   });
 
   group('VoiceConversationController', () {
+    test('Dec 29 January query shows next year and past tense shows this year',
+        () {
+      final controller = VoiceConversationController(
+        events: [
+          _event('today', '오늘 일정', DateTime(_dec29FixtureYear, 12, 29, 15)),
+          _event('past', '지난 일정', DateTime(_dec29FixtureYear, 1, 3, 15)),
+          _event('future', '다가오는 일정', DateTime(_dec29FixtureYear + 1, 1, 3, 15)),
+        ],
+        now: () => DateTime(_dec29FixtureYear, 12, 29, 12),
+      );
+      final future = controller.handle('1월3일 무슨 일정');
+      expect(future.action, VoiceConversationAction.showEvents);
+      expect(future.visibleEvents.map((event) => event.id), ['future']);
+      expect(future.draftEvent, isNull);
+      final past = controller.handle('1월3일 무슨 일정 있었어');
+      expect(past.action, VoiceConversationAction.showEvents);
+      expect(past.visibleEvents.map((event) => event.id), ['past']);
+      final range = controller.handle('12월30일부터 1월3일까지 무슨 일정');
+      expect(range.action, VoiceConversationAction.showEvents);
+      expect(range.visibleEvents.map((event) => event.id), ['future']);
+    });
+
     test('yearless guide query uses the bound saved date across New Year', () {
       final currentYear = _fixtureYear;
       final savedDate = DateTime(currentYear + 1, 1, 1);

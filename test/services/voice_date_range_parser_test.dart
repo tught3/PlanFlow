@@ -2,6 +2,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:planflow/services/voice_schedule_structure_service.dart';
 import 'package:planflow/services/voice_date_range_parser.dart';
 
+const _dec29FixtureYear = 2026;
+
 void main() {
   group('relative and yearless date parsing', () {
     final year = DateTime.now().year + 1;
@@ -52,6 +54,36 @@ void main() {
         VoiceDateRangeParser.parse('$year년 1월 3일', now: now)?.start,
         DateTime(year, 1, 3),
       );
+    });
+
+    test('Dec 29 queries honor year words, past tense, and New Year ranges', () {
+      final now = DateTime(_dec29FixtureYear, 12, 29, 12);
+      final cases = {
+        '1월3일 무슨 일정': DateTime(_dec29FixtureYear + 1, 1, 3),
+        '12월29일 무슨 일정': DateTime(_dec29FixtureYear, 12, 29),
+        '올해 1월3일 무슨 일정': DateTime(_dec29FixtureYear, 1, 3),
+        '내년 12월30일 무슨 일정': DateTime(_dec29FixtureYear + 1, 12, 30),
+        '작년 1월3일 무슨 일정': DateTime(_dec29FixtureYear - 1, 1, 3),
+        '2026년 1월3일 무슨 일정': DateTime(_dec29FixtureYear, 1, 3),
+        '지난 1월3일 무슨 일정': DateTime(_dec29FixtureYear, 1, 3),
+        '1월3일 무슨 일정 있었어': DateTime(_dec29FixtureYear, 1, 3),
+      };
+      for (final entry in cases.entries) {
+        expect(VoiceDateRangeParser.parse(entry.key, now: now)?.start,
+            entry.value, reason: entry.key);
+      }
+      final range = VoiceDateRangeParser.parse(
+        '12월30일부터 1월3일까지 무슨 일정',
+        now: now,
+      );
+      expect(range?.start, DateTime(_dec29FixtureYear, 12, 30));
+      expect(range?.end, DateTime(_dec29FixtureYear + 1, 1, 4));
+      final pastStart = VoiceDateRangeParser.parse(
+        '12월28일부터 1월3일까지 무슨 일정',
+        now: now,
+      );
+      expect(pastStart?.start, DateTime(_dec29FixtureYear + 1, 12, 28));
+      expect(pastStart?.end, DateTime(_dec29FixtureYear + 2, 1, 4));
     });
 
     test('a day that does not exist this month remains unrecognized', () {
@@ -150,7 +182,7 @@ void main() {
         )!;
         expect(multi.isMultiDay, isTrue);
         expect(multi.start, DateTime(testYear, 9, 12));
-        expect(multi.end, DateTime(testYear, 9, 13));
+        expect(multi.end, DateTime(testYear, 9, 14));
 
         final sameDayExplicit = VoiceDateRangeParser.parse(
           '9월 12일부터 12일까지 일정',

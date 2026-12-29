@@ -12,6 +12,7 @@ import 'package:planflow/services/stt_service.dart';
 import 'package:planflow/services/guide_quota_adapter.dart';
 import 'package:planflow/services/voice_command_analysis_service.dart';
 import 'package:planflow/services/voice_conversation_ad_gate.dart';
+import 'package:planflow/services/voice_conversation_controller.dart';
 import 'package:planflow/services/voice_conversation_entitlement.dart';
 import 'package:planflow/screens/voice/confirm_screen.dart';
 import 'package:planflow/screens/voice/voice_conversation_screen.dart';
@@ -393,6 +394,8 @@ class _QueryPhaseCoordinator implements GuideCoordinator {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
+
+const _dec29FixtureYear = 2026;
 
 void main() {
   for (final mode in [
@@ -2390,6 +2393,64 @@ void main() {
     expect(find.textContaining('음성 입력을 취소했어요'), findsNothing);
     expect(find.text('완료'), findsOneWidget);
   });
+
+  for (final spoken in [false, true]) {
+    testWidgets('Dec 29 January lookup from ${spoken ? 'speech' : 'text'}',
+        (tester) async {
+      const text = '1월3일 무슨 일정';
+      VoiceConversationAdGate.instance.delegateForTest =
+          const _AllowAllVoiceConversationAdGateDelegate();
+      final stt = _FakeSttService();
+      final controller = VoiceConversationController(
+        events: [],
+        now: () => DateTime(_dec29FixtureYear, 12, 29, 12),
+      );
+      VoiceConversationResult? result;
+      final router = GoRouter(
+        initialLocation: AppRoutes.voice,
+        routes: [
+          GoRoute(
+            path: AppRoutes.voice,
+            builder: (context, state) => VoiceInputScreen(
+              autoStartOverride: false,
+              sttService: stt,
+              userIdOverride: 'user-1',
+            ),
+          ),
+          GoRoute(
+            path: AppRoutes.voiceConversation,
+            builder: (context, state) {
+              final extra = state.extra as Map<String, dynamic>;
+              result = controller.handle(extra['initial_text'] as String);
+              return const SizedBox.shrink();
+            },
+          ),
+          GoRoute(
+            path: AppRoutes.confirm,
+            builder: (context, state) => const SizedBox.shrink(),
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+      if (spoken) {
+        await tester.tap(find.byKey(const ValueKey('voice-primary-button')));
+        await tester.pumpAndSettle();
+        stt.emitPartial(text);
+        await tester.pump();
+        await tester.tap(find.text('완료'));
+      } else {
+        await tester.enterText(find.byType(TextField), text);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('현재 내용으로 입력'));
+      }
+      await tester.pumpAndSettle();
+
+      expect(result?.action, VoiceConversationAction.showEvents);
+      expect(result?.queryRange?.start, DateTime(_dec29FixtureYear + 1, 1, 3));
+      expect(result?.draftEvent, isNull);
+    });
+  }
 
   testWidgets('내일 일정 확인해줘는 음성 조회 화면으로 이동한다', (tester) async {
     VoiceConversationAdGate.instance.delegateForTest =

@@ -8,6 +8,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../core/app_http.dart';
 import '../core/env.dart';
 import '../core/event_metadata.dart';
+import '../core/korean_calendar_date.dart';
 import '../core/korean_clock_time.dart';
 import '../core/local_time.dart';
 import '../core/region_settings.dart';
@@ -592,7 +593,8 @@ class GptService {
     normalized['pre_actions'] = _normalizePreActions(normalized['pre_actions']);
     final inferredStartAt = _inferStartAtFromRawText(rawText);
     final parsedStartAt = _parseDateTime(normalized['start_at']);
-    if (_hasAmbiguousMeridiemTime(rawText)) {
+    final ambiguousMeridiem = _hasAmbiguousMeridiemTime(rawText);
+    if (ambiguousMeridiem) {
       normalized['time_period_ambiguous'] = true;
     }
     if (inferredStartAt != null &&
@@ -602,6 +604,24 @@ class GptService {
           inferredStartAt: inferredStartAt,
         )) {
       normalized['start_at'] = inferredStartAt.toIso8601String();
+    }
+    if (ambiguousMeridiem &&
+        inferredStartAt != null &&
+        parsedStartAt != null &&
+        !_sameCalendarDay(parsedStartAt, inferredStartAt) &&
+        koreanMonthDayPattern.hasMatch(rawText)) {
+      final correctedStart = planflowLocal(parsedStartAt).copyWith(
+        year: inferredStartAt.year,
+        month: inferredStartAt.month,
+        day: inferredStartAt.day,
+      );
+      normalized['start_at'] = correctedStart.toIso8601String();
+      final parsedEndAt = _parseDateTime(normalized['end_at']);
+      if (parsedEndAt != null) {
+        normalized['end_at'] = correctedStart
+            .add(parsedEndAt.difference(parsedStartAt))
+            .toIso8601String();
+      }
     }
     _applyDefaultStartTimeForImplicitTime(
       normalized,
@@ -1573,33 +1593,9 @@ $_scheduleSystemPrompt
     final monthOffset = koreanRelativeWeekMonthDate(text, today);
     if (monthOffset != null) return monthOffset;
 
-    final explicitDate = RegExp(
-      r'(?<![가-힣a-zA-Z0-9])(?:(?<yearContext>내년|작년|올해|금년|지난해)\s*)?(?:(?<year>\d{4})년\s*)?(?<month>\d{1,2})월\s*(?<day>\d{1,2})일'
-      '$koreanCalendarDateEnd',
-    ).firstMatch(text);
+    final explicitDate = koreanMonthDayPattern.firstMatch(text);
     if (explicitDate != null) {
-      final yearText = explicitDate.namedGroup('year');
-      final monthText = explicitDate.namedGroup('month');
-      final dayText = explicitDate.namedGroup('day');
-      final month = int.tryParse(monthText ?? '');
-      final day = int.tryParse(dayText ?? '');
-      if (month != null && day != null) {
-        final context = explicitDate.namedGroup('yearContext');
-        final year = int.tryParse(yearText ?? '') ??
-            switch (context) {
-              '내년' => now.year + 1,
-              '작년' || '지난해' => now.year - 1,
-              _ => now.year
-            };
-        var candidate = DateTime(year, month, day);
-        if (yearText == null &&
-            context == null &&
-            candidate.isBefore(today) &&
-            candidate.year == now.year) {
-          candidate = DateTime(year + 1, month, day);
-        }
-        return candidate;
-      }
+      return resolveKoreanMonthDay(explicitDate, today);
     }
 
     final dayOnly = RegExp(

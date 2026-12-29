@@ -1,3 +1,4 @@
+import '../core/korean_calendar_date.dart';
 import '../core/korean_clock_time.dart';
 import 'voice_text_cleanup_service.dart';
 
@@ -324,10 +325,16 @@ class VoiceScheduleStructureService {
     final reference = now ?? DateTime.now();
     final patterns = <RegExp>[
       RegExp(
-        r'(?:(?<startYear>\d{4})\s*년\s*)?(?<startMonth>\d{1,2})\s*월\s*(?<startDay>\d{1,2})\s*일?\s*(?:부터|에서|~|-)\s*(?:(?<endYear>\d{4})\s*년\s*)?(?:(?<endMonth>\d{1,2})\s*월\s*)?(?<endDay>\d{1,2})\s*일?\s*(?:까지|동안)?',
+        '(?:(?<startYear>$koreanCalendarYearPattern)\\s*)?'
+        r'(?<startMonth>\d{1,2})\s*월\s*(?<startDay>\d{1,2})\s*일?\s*(?:부터|에서|~|-)\s*'
+        '(?:(?<endYear>$koreanCalendarYearPattern)\\s*)?'
+        r'(?:(?<endMonth>\d{1,2})\s*월\s*)?(?<endDay>\d{1,2})\s*일?\s*(?:까지|동안)?',
       ),
       RegExp(
-        r'(?:(?<startYear>\d{4})\s*년\s*)?(?<startDay>\d{1,2})\s*일?\s*(?:부터|에서|~|-)\s*(?:(?<endYear>\d{4})\s*년\s*)?(?:(?<endMonth>\d{1,2})\s*월\s*)?(?<endDay>\d{1,2})\s*일?\s*(?:까지|동안)',
+        '(?:(?<startYear>$koreanCalendarYearPattern)\\s*)?'
+        r'(?<startDay>\d{1,2})\s*일?\s*(?:부터|에서|~|-)\s*'
+        '(?:(?<endYear>$koreanCalendarYearPattern)\\s*)?'
+        r'(?:(?<endMonth>\d{1,2})\s*월\s*)?(?<endDay>\d{1,2})\s*일?\s*(?:까지|동안)',
       ),
     ];
 
@@ -341,39 +348,24 @@ class VoiceScheduleStructureService {
         continue;
       }
 
-      final startYear =
-          int.tryParse(match.namedGroup('startYear') ?? '') ?? reference.year;
-      final startMonth =
-          int.tryParse(match.namedGroup('startMonth') ?? '') ?? reference.month;
-      final startDay = int.tryParse(match.namedGroup('startDay') ?? '');
-      final endYearText = match.namedGroup('endYear');
-      final endMonthText = match.namedGroup('endMonth');
-      final endDay = int.tryParse(match.namedGroup('endDay') ?? '');
-      if (startDay == null || endDay == null) {
-        continue;
-      }
-
-      var endYear = int.tryParse(endYearText ?? '') ?? startYear;
-      var endMonth = int.tryParse(endMonthText ?? '') ?? startMonth;
-      var start = DateTime(startYear, startMonth, startDay);
-      var endDate = DateTime(endYear, endMonth, endDay);
-      if (endDate.isBefore(start)) {
-        if (endMonthText == null || endMonthText.isEmpty) {
-          endDate = DateTime(endYear, endMonth + 1, endDay);
-        } else if (endYearText == null || endYearText.isEmpty) {
-          endYear += 1;
-          endDate = DateTime(endYear, endMonth, endDay);
-        }
-      }
-      if (start.isBefore(
-              DateTime(reference.year, reference.month, reference.day)) &&
-          match.namedGroup('startYear') == null &&
-          start.year == reference.year) {
-        start = DateTime(start.year + 1, start.month, start.day);
-        if (!endDate.isAfter(start)) {
-          endDate = DateTime(endDate.year + 1, endDate.month, endDate.day);
-        }
-      }
+      final start = resolveKoreanCalendarDate(
+        reference: reference,
+        yearText: match.namedGroup('startYear'),
+        month: match.groupNames.contains('startMonth')
+            ? int.parse(match.namedGroup('startMonth')!)
+            : null,
+        day: int.parse(match.namedGroup('startDay')!),
+        keepPast: hasKoreanPastDateCue(source),
+      );
+      if (start == null) continue;
+      final endDate = resolveKoreanCalendarDate(
+        reference: reference,
+        rangeStart: start,
+        yearText: match.namedGroup('endYear'),
+        month: int.tryParse(match.namedGroup('endMonth') ?? ''),
+        day: int.parse(match.namedGroup('endDay')!),
+      );
+      if (endDate == null || endDate.isBefore(start)) continue;
 
       return VoiceScheduleDateRange(
         startAt: DateTime(start.year, start.month, start.day),
@@ -464,32 +456,10 @@ class VoiceScheduleStructureService {
     String source,
     DateTime reference,
   ) {
-    final match = RegExp(
-      r'(?:(?<yearContext>내년|작년|올해|금년|지난해)\s*)?'
-      '$_dateStart'
-      r'(?:(?<year>\d{4})\s*년\s*)?(?<month>\d{1,2})\s*월\s*(?<day>\d{1,2})\s*일'
-      '$_dateEnd',
-    ).firstMatch(source);
-    if (match == null) {
-      return null;
-    }
-    final month = int.tryParse(match.namedGroup('month') ?? '');
-    final day = int.tryParse(match.namedGroup('day') ?? '');
-    if (month == null || day == null) {
-      return null;
-    }
-    final explicitYear = int.tryParse(match.namedGroup('year') ?? '');
-    final yearContext = match.namedGroup('yearContext');
-    final year = explicitYear ??
-        switch (yearContext) {
-          '내년' => reference.year + 1,
-          '작년' || '지난해' => reference.year - 1,
-          _ => reference.year,
-        };
-    final start = DateTime(year, month, day);
-    if (start.year != year || start.month != month || start.day != day) {
-      return null;
-    }
+    final match = koreanMonthDayPattern.firstMatch(source);
+    if (match == null) return null;
+    final start = resolveKoreanMonthDay(match, reference);
+    if (start == null) return null;
     if (koreanClockTimeParts(source).isNotEmpty ||
         koreanRelativeTimeOffset(source) != null) {
       return null;

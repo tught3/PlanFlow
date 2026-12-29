@@ -11,6 +11,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/constants.dart';
 import '../../core/diag_logger.dart';
 import '../../core/env.dart';
+import '../../core/korean_calendar_date.dart';
 import '../../core/local_time.dart';
 import '../../core/responsive.dart';
 import '../../core/theme.dart';
@@ -488,7 +489,10 @@ class _ConfirmScreenState extends State<ConfirmScreen>
       widget.parsedSchedule['supplies'],
     ).map(_SupplyDraft.new).toList(growable: true);
     _preActions = _initialPreActions();
-    _startAt = _safeStartAt(widget.parsedSchedule['start_at']);
+    _startAt = _safeStartAt(
+      widget.parsedSchedule['start_at'],
+      rawText: rawTextForLocalParse,
+    );
     _endAt = _safeEndAt(
       widget.parsedSchedule['end_at'],
       _startAt,
@@ -1954,7 +1958,10 @@ class _ConfirmScreenState extends State<ConfirmScreen>
         }
 
         if (!_startEditedByUser) {
-          _startAt = _safeStartAt(parsed['start_at'] ?? _startAt);
+          _startAt = _safeStartAt(
+            parsed['start_at'] ?? _startAt,
+            rawText: rawText,
+          );
         }
         _setAmbiguousTimeFromParsed(parsed);
         if (!_endEditedByUser) {
@@ -4371,16 +4378,22 @@ class _ConfirmScreenState extends State<ConfirmScreen>
     return parsed.isUtc ? planflowLocal(parsed) : parsed;
   }
 
-  DateTime _safeStartAt(Object? value) {
+  DateTime _safeStartAt(Object? value, {String? rawText}) {
     final now = _localNow();
     final parsed = _dateTimeValue(value);
-    if (parsed == null) {
-      return DateTime(now.year, now.month, now.day, 9);
+    if (parsed != null &&
+        !parsed.isBefore(now.subtract(const Duration(days: 1)))) {
+      return parsed;
     }
-    if (parsed.isBefore(now.subtract(const Duration(days: 1)))) {
-      return DateTime(now.year, now.month, now.day, 9);
+    if (rawText != null && koreanMonthDayPattern.hasMatch(rawText)) {
+      final inferred = GptService(now: () => now).inferStartAtFromRawText(rawText);
+      if (inferred != null) {
+        return parsed != null && planflowIsSameLocalDay(parsed, inferred)
+            ? parsed
+            : inferred;
+      }
     }
-    return parsed;
+    return DateTime(now.year, now.month, now.day, 9);
   }
 
   DateTime? _safeEndAt(Object? value, DateTime startAt, {String? rawText}) {

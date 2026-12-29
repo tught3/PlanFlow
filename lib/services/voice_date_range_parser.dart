@@ -1,3 +1,4 @@
+import '../core/korean_calendar_date.dart';
 import '../core/local_time.dart';
 
 class VoiceDateRangeParseResult {
@@ -6,14 +7,16 @@ class VoiceDateRangeParseResult {
     required this.end,
     required this.label,
     this.isMultiDay = false,
+    this.lastCalendarDay,
   });
 
   final DateTime start;
   final DateTime end;
   final String label;
 
-  /// Whether [end] is an actual multi-day event boundary rather than the
-  /// half-open next-day boundary used for a single-day query.
+  /// Calendar end date spoken for an explicit range, used for event drafts.
+  final DateTime? lastCalendarDay;
+
   final bool isMultiDay;
 }
 
@@ -37,7 +40,7 @@ class VoiceDateRangeParser {
     // Check an explicit calendar range before the single-date parser. Without
     // this, "9월 12일부터 13일까지" is truncated to the first day and later
     // consumers cannot preserve the requested multi-day boundary.
-    final explicitRange = _parseExplicitRange(normalized, today.year);
+    final explicitRange = _parseExplicitRange(normalized, today);
     if (explicitRange != null) {
       return explicitRange;
     }
@@ -125,33 +128,7 @@ class VoiceDateRangeParser {
   }
 
   static DateTime? _parseAbsoluteDate(String normalized, DateTime today) {
-    final match = RegExp(
-      r'(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일',
-    ).firstMatch(normalized);
-    if (match == null) {
-      return null;
-    }
-    final explicitYear = int.tryParse(match.group(1) ?? '');
-    final precedingText = normalized.substring(0, match.start);
-    final previousYear = precedingText.contains('작년');
-    final year = explicitYear ?? (previousYear ? today.year - 1 : today.year);
-    final month = int.tryParse(match.group(2) ?? '');
-    final day = int.tryParse(match.group(3) ?? '');
-    if (month == null || day == null) {
-      return null;
-    }
-    final start = DateTime(year, month, day);
-    if (start.year != year || start.month != month || start.day != day) {
-      return null;
-    }
-    if (explicitYear != null ||
-        previousYear ||
-        precedingText.contains('지난') ||
-        !start.isBefore(today)) {
-      return start;
-    }
-    final nextYear = DateTime(year + 1, month, day);
-    return nextYear.month == month && nextYear.day == day ? nextYear : null;
+    return resolveKoreanMonthDay(koreanMonthDayPattern.firstMatch(normalized), today);
   }
 
   static VoiceDateRangeParseResult? _parseRelativeDayDuration(
@@ -185,41 +162,37 @@ class VoiceDateRangeParser {
 
   static VoiceDateRangeParseResult? _parseExplicitRange(
     String normalized,
-    int defaultYear,
+    DateTime today,
   ) {
     final match = RegExp(
-      r'(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일?\s*(?:부터|에서|~|-|–)\s*'
-      r'(?:(\d{4})\s*년\s*)?(?:(\d{1,2})\s*월\s*)?(\d{1,2})\s*일?\s*(?:까지|동안)?',
+      '(?:(?<startYear>$koreanCalendarYearPattern)\\s*)?'
+      r'(?<month>\d{1,2})\s*월\s*(?<day>\d{1,2})\s*일?\s*(?:부터|에서|~|-|–)\s*'
+      '(?:(?<endYear>$koreanCalendarYearPattern)\\s*)?'
+      r'(?:(?<endMonth>\d{1,2})\s*월\s*)?(?<endDay>\d{1,2})\s*일?\s*(?:까지|동안)?',
     ).firstMatch(normalized);
     if (match == null) return null;
-    final year = int.tryParse(match.group(1) ?? '') ?? defaultYear;
-    final month = int.tryParse(match.group(2) ?? '');
-    final day = int.tryParse(match.group(3) ?? '');
-    final endYear = int.tryParse(match.group(4) ?? '') ?? year;
-    final endMonth = int.tryParse(match.group(5) ?? '') ?? month;
-    final endDay = int.tryParse(match.group(6) ?? '');
-    if (month == null || day == null || endMonth == null || endDay == null) {
-      return null;
-    }
-    final start = DateTime(year, month, day);
-    var end = DateTime(endYear, endMonth, endDay);
-    if (start.year != year ||
-        start.month != month ||
-        start.day != day ||
-        end.year != endYear ||
-        end.month != endMonth ||
-        end.day != endDay) {
-      return null;
-    }
-    if (end.isBefore(start)) {
-      end = (match.group(5) == null)
-          ? DateTime(endYear, endMonth + 1, endDay)
-          : DateTime(endYear + 1, endMonth, endDay);
-    }
+
+    final start = resolveKoreanCalendarDate(
+      reference: today,
+      yearText: match.namedGroup('startYear'),
+      month: int.parse(match.namedGroup('month')!),
+      day: int.parse(match.namedGroup('day')!),
+      keepPast: hasKoreanPastDateCue(normalized),
+    );
+    if (start == null) return null;
+    final end = resolveKoreanCalendarDate(
+      reference: today,
+      rangeStart: start,
+      yearText: match.namedGroup('endYear'),
+      month: int.tryParse(match.namedGroup('endMonth') ?? ''),
+      day: int.parse(match.namedGroup('endDay')!),
+    );
+    if (end == null || end.isBefore(start)) return null;
     final isMultiDay = !end.isAtSameMomentAs(start);
     return VoiceDateRangeParseResult(
       start: start,
-      end: isMultiDay ? end : start.add(const Duration(days: 1)),
+      end: DateTime(end.year, end.month, end.day + 1),
+      lastCalendarDay: end,
       label: '${start.month}월 ${start.day}일-${end.month}월 ${end.day}일',
       isMultiDay: isMultiDay,
     );

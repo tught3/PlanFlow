@@ -1,5 +1,6 @@
 import '../onboarding/real_ui_guide/guide_contract.dart';
 import '../onboarding/real_ui_guide/guide_guards.dart';
+import '../core/korean_calendar_date.dart';
 import '../core/korean_clock_time.dart';
 import '../core/local_time.dart';
 import '../core/recurrence_expansion.dart';
@@ -1156,15 +1157,15 @@ class VoiceConversationController {
       final draftTitle = route.targetText.trim().isNotEmpty
           ? route.targetText.trim()
           : route.cleanedText.trim();
-      final range = _parseDateRange(text);
       final now = planflowLocal((_now ?? planflowNow)());
+      final range = VoiceDateRangeParser.parse(text, now: now);
       final startAt = _defaultDraftStartAt(range?.start, now);
       // Date-range parsing uses a half-open [start, end) boundary for
       // single-day queries (e.g. 9월 12일 -> 9/12 00:00..9/13 00:00).
       // That boundary must never become the event's actual end time. Only
       // explicit multi-day input may use the parsed range end for creation.
       final endAt = range?.isMultiDay == true
-          ? range!.end
+          ? range!.lastCalendarDay ?? range.end
           : startAt.add(const Duration(hours: 1));
       final draft = EventModel(
         id: '',
@@ -2635,7 +2636,9 @@ class VoiceConversationController {
     bool dateOnly = false,
   }) {
     final dateMatches = RegExp(
-      r'((?:그\s*)?다음\s*날(?:로|에|으로)?|(?:하루|이틀|삼일|\d+\s*일)\s*(?:뒤|후)(?:로|에|으로)?|(?:하루|이틀|삼일|\d+\s*일)\s*(?:전|앞)(?:으로|로|에)?|(?:이번|다음|다다음)\s*주\s*)?[월화수목금토일]요일|오늘|내일\s*모레|내일|모레|글피|(?:\d{4}\s*년\s*)?\d{1,2}\s*월\s*\d{1,2}\s*일|(?<!\d)\d{1,2}\s*일(?:로|에|부터|까지)?|매월\s*(?:첫\s*번째|첫째|두\s*번째|둘째|세\s*번째|셋째|네\s*번째|넷째|마지막)\s*[월화수목금토일]\s*요일|매월\s*\d{1,2}\s*일',
+      r'((?:그\s*)?다음\s*날(?:로|에|으로)?|(?:하루|이틀|삼일|\d+\s*일)\s*(?:뒤|후)(?:로|에|으로)?|(?:하루|이틀|삼일|\d+\s*일)\s*(?:전|앞)(?:으로|로|에)?|(?:이번|다음|다다음)\s*주\s*)?[월화수목금토일]요일|오늘|내일\s*모레|내일|모레|글피|'
+      '(?:(?:지난|$koreanCalendarYearPattern)\\s*)?'
+      r'\d{1,2}\s*월\s*\d{1,2}\s*일|(?<!\d)\d{1,2}\s*일(?:로|에|부터|까지)?|매월\s*(?:첫\s*번째|첫째|두\s*번째|둘째|세\s*번째|셋째|네\s*번째|넷째|마지막)\s*[월화수목금토일]\s*요일|매월\s*\d{1,2}\s*일',
     ).allMatches(text).toList(growable: false);
     if (dateMatches.isEmpty) {
       return null;

@@ -1,7 +1,22 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planflow/services/voice_schedule_structure_service.dart';
 
+const _dec29FixtureYear = 2026;
+
 void main() {
+  test('Dec 29 schedule extraction rolls a bare January date forward', () {
+    const service = VoiceScheduleStructureService();
+    final now = DateTime(_dec29FixtureYear, 12, 29, 12);
+    final single = service.extractDateRange('1월3일 무슨 일정', now: now);
+    expect(single?.startAt, DateTime(_dec29FixtureYear + 1, 1, 3));
+    final range = service.extractDateRange(
+      '올해 12월28일부터 1월3일까지 휴가',
+      now: now,
+    );
+    expect(range?.startAt, DateTime(_dec29FixtureYear, 12, 28));
+    expect(range?.endAt, DateTime(_dec29FixtureYear + 1, 1, 3, 23, 59, 59));
+  });
+
   test('earlier relative date is not replaced by a title date', () {
     const service = VoiceScheduleStructureService();
     expect(
