@@ -199,6 +199,9 @@ class DepartureAlarmService {
   static const String _preflightPrefix = 'departure_alarm:preflight:';
   static const String _locationUnavailableBody = '현재 위치를 확인하지 못한 예상 시간입니다.';
 
+  static bool get _isAndroid =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   final AppPermissionService? _permissionService;
   final Future<GeoPoint?> Function()? _currentLocationProvider;
   final Future<GeoPoint?> Function()? _freshCurrentLocationProvider;
@@ -1449,12 +1452,13 @@ class DepartureAlarmService {
     final notificationId = _notifications.notificationIdFor(
       eventAlarmKey(event, 'departure'),
     );
+    final showLocationWarning = _isAndroid && locationUnavailable;
     final body = _bodyFor(
           event,
           travelMinutes,
           safetyMargin: safetyMargin,
         ) +
-        (locationUnavailable ? '\n$_locationUnavailableBody' : '') +
+        (showLocationWarning ? '\n$_locationUnavailableBody' : '') +
         (additionalBody == null ? '' : '\n$additionalBody');
     final payload = NotificationService.departurePayloadFor(
       event.id,
@@ -1491,7 +1495,7 @@ class DepartureAlarmService {
       // Preserve the warning if refresh has to restore this departure later.
       final preferences = await SharedPreferences.getInstance();
       final key = _estimatedRouteKey(event);
-      if (locationUnavailable) {
+      if (showLocationWarning) {
         await preferences.setString(key, _freshRouteSignature(event));
       } else {
         await preferences.remove(key);
@@ -1858,15 +1862,17 @@ class DepartureAlarmService {
       return (point: await _loadCachedOrigin(), confirmed: false);
     }
     try {
-      final permissionGranted = await _permissions.checkLocationPermission();
+      final permissions = _permissions;
+      final permissionGranted = await permissions.checkLocationPermission();
       if (permissionGranted) {
-        final lastKnownOrigin = await _permissions.getLastKnownLocation();
+        final lastKnownOrigin = await permissions.getLastKnownLocation();
         if (lastKnownOrigin != null) {
           await _cacheLastOrigin(lastKnownOrigin);
           return (point: lastKnownOrigin, confirmed: false);
         }
-        final currentOrigin = await _permissions
-            .getFreshCurrentLocation()
+        final currentOrigin = await (_isAndroid
+                ? permissions.getFreshCurrentLocation()
+                : permissions.getCurrentLocation())
             .timeout(const Duration(seconds: 5));
         if (currentOrigin != null) {
           await _cacheLastOrigin(currentOrigin);

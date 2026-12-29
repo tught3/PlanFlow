@@ -2286,6 +2286,50 @@ void main() {
         contains('현재 위치를 확인하지 못한 예상 시간입니다.'));
   });
 
+  for (final hasLastKnownLocation in [true, false]) {
+    test(
+        'iOS schedules without a location warning using '
+        '${hasLastKnownLocation ? 'last known location' : 'current location fallback'}',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final now = DateTime.now();
+      final permissions = _FakeIosLocationPermissions(
+        hasLastKnownLocation: hasLastKnownLocation,
+      );
+      final notifications = _FakeNotificationService();
+      final service = DepartureAlarmService(
+        permissionService: permissions,
+        travelTimeBufferService: _FakeTravelTimeBufferService(
+          routeEstimate: const TravelTimeBufferEstimate(
+            buffer: Duration(minutes: 20),
+            source: TravelTimeBufferSource.coordinates,
+            reason: 'test',
+          ),
+        ),
+        notificationService: notifications,
+        now: () => now,
+      );
+
+      final result = await service.scheduleForEvent(
+        EventModel(
+          id: 'ios-departure',
+          userId: 'user-1',
+          title: '판교 방문',
+          startAt: now.add(const Duration(hours: 1)),
+          locationLat: 37.39,
+          locationLng: 127.11,
+        ),
+        rescheduleMonitor: false,
+      );
+
+      expect(result.isScheduled, isTrue, reason: result.skippedReason);
+      expect(permissions.currentLocationCalls, hasLastKnownLocation ? 0 : 1);
+      expect(notifications.criticalBodies.single,
+          isNot(contains('현재 위치를 확인하지 못한 예상 시간입니다.')));
+    });
+  }
+
   // [PREVENT] 백그라운드(cacheOnlyLocation)에선 이동시간 routes API(원격)를 호출하지 않는다.
   // 실증: scheduleForEvent가 cacheOnly여도 estimateWithMapApis를 원격 호출하면
   // TMAP routes API가 매 모니터/동기화마다 모든 일정에 호출돼 폭주 → 네트워크/CPU 폭주
@@ -2483,6 +2527,27 @@ void main() {
     expect(notifications.criticalTitles, isNotEmpty);
     expect(pendingStore.written, isEmpty);
   });
+}
+
+class _FakeIosLocationPermissions extends AppPermissionService {
+  _FakeIosLocationPermissions({required this.hasLastKnownLocation});
+
+  static const _origin = GeoPoint(latitude: 37.5, longitude: 127);
+  final bool hasLastKnownLocation;
+  int currentLocationCalls = 0;
+
+  @override
+  Future<bool> checkLocationPermission() async => true;
+
+  @override
+  Future<GeoPoint?> getLastKnownLocation() async =>
+      hasLastKnownLocation ? _origin : null;
+
+  @override
+  Future<GeoPoint?> getCurrentLocation() async {
+    currentLocationCalls++;
+    return _origin;
+  }
 }
 
 class _FakeTravelTimeBufferService extends TravelTimeBufferService {
