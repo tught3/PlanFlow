@@ -1154,6 +1154,80 @@ void main() {
       expect(notifications.pendingIds, isEmpty);
     });
 
+    for (final useMonitor in [false, true]) {
+      test(
+          'S6 keeps the location warning during ${useMonitor ? 'monitor refresh' : 'foreground sync'}',
+          () async {
+        const warning = '현재 위치를 확인하지 못한 예상 시간입니다.';
+        final booked =
+            await service.scheduleForEvent(event, rescheduleMonitor: false);
+        final id = notifications.departureIds.single;
+        origin = null;
+        for (var check = 0; check < 3; check++) {
+          now = preflight.preflightTimes.last;
+          final result = await service.runPreflightForEvent(
+            event.id,
+            userId: event.userId,
+            background: true,
+            scheduledCheckAt: now,
+          );
+          expect(result.notifyAt, booked.notifyAt);
+          expect(result.travelMinutes, booked.travelMinutes);
+        }
+        expect(notifications.bodies.last, contains(warning));
+        final bookingsBeforeSync = notifications.departureIds.length;
+
+        if (useMonitor) {
+          final result = await service.refreshUpcoming(userId: event.userId);
+          expect(result.scheduled, 1);
+        } else {
+          final result =
+              await service.scheduleForEvent(event, rescheduleMonitor: false);
+          expect(result.isScheduled, isTrue);
+        }
+        expect(notifications.departureIds.length, bookingsBeforeSync + 1);
+        expect(notifications.departureIds.last, id);
+        expect(notifications.bodies.last, contains(warning));
+
+        origin = const GeoPoint(latitude: 37.5, longitude: 127);
+        final recovered = await service.runPreflightForEvent(
+          event.id,
+          userId: event.userId,
+          fallbackAt: booked.notifyAt,
+        );
+        expect(recovered.notifyAt, booked.notifyAt);
+        expect(notifications.departureIds.last, id);
+        expect(notifications.bodies.last, isNot(contains(warning)));
+      });
+    }
+
+    test('S6 restores the warning after an earlier successful preflight',
+        () async {
+      const warning = '현재 위치를 확인하지 못한 예상 시간입니다.';
+      final booked =
+          await service.scheduleForEvent(event, rescheduleMonitor: false);
+      for (var check = 0; check < 3; check++) {
+        now = preflight.preflightTimes.last;
+        final result = await service.runPreflightForEvent(
+          event.id,
+          userId: event.userId,
+          background: true,
+          scheduledCheckAt: now,
+        );
+        expect(result.notifyAt, booked.notifyAt);
+        origin = null;
+      }
+      expect(notifications.bodies.last, contains(warning));
+      final id = notifications.departureIds.last;
+      notifications.pendingIds.remove(id);
+
+      final restored =
+          await service.scheduleForEvent(event, rescheduleMonitor: false);
+      expect(restored.notifyAt, booked.notifyAt);
+      expect(notifications.departureIds.last, id);
+      expect(notifications.bodies.last, contains(warning));
+    });
+
     test('preflight cleanup removes unreadable snapshot keys', () async {
       const corruptKey = 'departure_alarm:preflight:corrupt:departure';
       const wrongTypeKey = 'departure_alarm:preflight:wrong-type:departure';
@@ -2208,6 +2282,8 @@ void main() {
     expect(travel.lastOriginLat, 37.5);
     expect(travel.lastOriginLng, 127.0);
     expect(notifications.criticalTitles, contains('지금 출발해야 해요'));
+    expect(notifications.criticalBodies.single,
+        contains('현재 위치를 확인하지 못한 예상 시간입니다.'));
   });
 
   // [PREVENT] 백그라운드(cacheOnlyLocation)에선 이동시간 routes API(원격)를 호출하지 않는다.
