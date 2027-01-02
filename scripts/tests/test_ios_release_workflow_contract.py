@@ -49,6 +49,19 @@ class ManualReviewMetadataContractTests(unittest.TestCase):
         self.assertIn("Live manual submission requires SUBMIT_PLANFLOW_IOS_REVIEW", workflow)
 
 
+class ReleaseNotesOptInContractTests(unittest.TestCase):
+    def test_both_submission_workflows_use_the_version_bound_release_notes_config(self):
+        # Both workflows rely on config/store/ios-release-notes.json carrying
+        # the version-bound release notes and the explicit allowOverwriteExisting
+        # opt-in: the workflow flag was never wired in, so this file is what lets
+        # the script replace App Store Connect's copied previous-version notes.
+        manual = WORKFLOW_PATH.with_name("ios-app-review-submit.yml").read_text(encoding="utf-8")
+        for text in (manual, _load_workflow_text()):
+            self.assertIn("--whats-new-file config/store/ios-release-notes.json", text)
+        notes = json.loads((ROOT / "config" / "store" / "ios-release-notes.json").read_text(encoding="utf-8"))
+        self.assertIs(notes.get("allowOverwriteExisting"), True)
+
+
 class WorkflowTextTests(unittest.TestCase):
     """Assertions against the raw YAML text (style matches
     test_collect_asc_beta_crash_feedback.py's workflow-text assertions)."""

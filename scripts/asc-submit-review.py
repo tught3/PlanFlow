@@ -3,12 +3,13 @@
 
 The planning path is read-only. Mutations are limited to the selected version,
 its build relationship, its release option, version-matched localized release
-notes when missing (or, only with the explicit opt-in
---allow-overwrite-release-notes, when they differ), and a review submission
-containing that version alone. Review contact information is never overwritten,
-and existing non-empty release notes are never overwritten unless that opt-in
-flag is given; every other existing metadata field (for example marketingUrl)
-still fails closed on mismatch.
+notes when missing (or, only with an explicit opt-in, when they differ), and a
+review submission containing that version alone. Review contact information is
+never overwritten, and existing non-empty release notes are never overwritten
+unless that opt-in is given either by --allow-overwrite-release-notes or by
+"allowOverwriteExisting": true in the version-bound --whats-new-file JSON
+(its version must equal the target version string); every other existing
+metadata field (for example marketingUrl) still fails closed on mismatch.
 
 Opt-in replacement (--replace-existing-build OLD): before any mutation the
 script proves, against freshly fetched App Store Connect state, that this exact
@@ -521,6 +522,10 @@ def _release_localization_updates(localizations: list[dict], version_string: str
         raise SubmissionError("BLOCKED_STORE_METADATA: no App Store version localization exists; complete the App Store product page")
     if not isinstance(whats_new, dict) or whats_new.get("version") != version_string or not isinstance(whats_new.get("localizations"), dict):
         raise SubmissionError("BLOCKED_RELEASE_NOTES: provide version-matched localized release notes")
+    notes_opt_in = whats_new.get("allowOverwriteExisting", False)
+    if not isinstance(notes_opt_in, bool):
+        raise SubmissionError("BLOCKED_RELEASE_NOTES: allowOverwriteExisting must be a boolean")
+    overwrite_allowed = allow_overwrite_release_notes or notes_opt_in
     notes_by_locale = whats_new["localizations"]
     if marketing_url is not None and (not isinstance(marketing_url, str)
             or not re.fullmatch(r"https://[^\s]+", marketing_url)):
@@ -547,7 +552,7 @@ def _release_localization_updates(localizations: list[dict], version_string: str
             raise SubmissionError(f"BLOCKED_RELEASE_NOTES: provide non-empty release notes for locale {locale}")
         existing_note = str(localization_attrs.get("whatsNew") or "").strip()
         if existing_note != note.strip():
-            if existing_note and not allow_overwrite_release_notes:
+            if existing_note and not overwrite_allowed:
                 raise SubmissionError(f"BLOCKED_RELEASE_NOTES_MISMATCH: {locale} already has different release notes; refusing to overwrite")
             note_updates.append((localization_id, {"whatsNew": note.strip()}))
         if marketing_url is not None:
@@ -962,7 +967,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--bundle-id", required=True)
     parser.add_argument("--version", required=True, help="Exact App Store marketing version, X.Y.Z")
     parser.add_argument("--build", required=True, help="Exact App Store Connect build number (old build for cancel-only)")
-    parser.add_argument("--whats-new-file", required=True, help="Version-bound JSON release notes by locale")
+    parser.add_argument("--whats-new-file", required=True, help="Version-bound JSON release notes by locale; an explicit \"allowOverwriteExisting\": true opts in to replacing different existing notes for the same version")
     parser.add_argument("--marketing-url", help="HTTPS marketing URL to set on each App Store localization")
     parser.add_argument("--dry-run", action="store_true", help="Read-only validation and plan")
     parser.add_argument("--allow-overwrite-release-notes", action="store_true",
@@ -989,6 +994,26 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_release_notes(path: str) -> dict:
+    """Read the version-bound release-notes JSON handed in by --whats-new-file.
+
+    The file may also carry an explicit "allowOverwriteExisting": true boolean,
+    which is forwarded unchanged so the type is validated where the overwrite
+    decision is made (only for the matching version string).
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            notes_doc = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        raise SubmissionError("BLOCKED_RELEASE_NOTES: version-bound release-notes JSON could not be read") from None
+    if not isinstance(notes_doc, dict):
+        raise SubmissionError("BLOCKED_RELEASE_NOTES: version-bound release-notes JSON could not be read")
+    notes = {"version": notes_doc.get("version"), "localizations": notes_doc.get("whatsNew")}
+    if "allowOverwriteExisting" in notes_doc:
+        notes["allowOverwriteExisting"] = notes_doc["allowOverwriteExisting"]
+    return notes
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -996,12 +1021,7 @@ def main(argv: list[str] | None = None) -> int:
         credentials = argparse.Namespace(key_id=None, issuer_id=None, private_key_path=None, private_key_base64=None)
         key_id, issuer_id, private_key = helpers.resolve_credentials(credentials)
         token = helpers.make_token(private_key, key_id, issuer_id)
-        try:
-            with open(args.whats_new_file, "r", encoding="utf-8") as handle:
-                notes_doc = json.load(handle)
-        except (OSError, json.JSONDecodeError):
-            raise SubmissionError("BLOCKED_RELEASE_NOTES: version-bound release-notes JSON could not be read") from None
-        notes = {"version": notes_doc.get("version"), "localizations": notes_doc.get("whatsNew")}
+        notes = _load_release_notes(args.whats_new_file)
         result = submit(AscClient(token), args.bundle_id, args.version, args.build, whats_new=notes,
                         marketing_url=args.marketing_url, dry_run=args.dry_run,
                         replace_existing_build=args.replace_existing_build, replace_confirm=args.confirm_replace,
