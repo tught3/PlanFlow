@@ -2989,24 +2989,18 @@ class VoiceConversationController {
   }
 
   DateTime _addMonthsClamped(DateTime value, int months) {
-    final targetMonthIndex = value.month + months;
-    final targetYear = value.year + ((targetMonthIndex - 1) ~/ 12);
-    final targetMonth = ((targetMonthIndex - 1) % 12) + 1;
-    final day = value.day.clamp(1, _lastDayOfMonth(targetYear, targetMonth));
+    final targetMonth = value.month + months;
+    final lastDay = DateTime(value.year, targetMonth + 1, 0).day;
     return DateTime(
-      targetYear,
+      value.year,
       targetMonth,
-      day,
+      value.day.clamp(1, lastDay),
       value.hour,
       value.minute,
       value.second,
       value.millisecond,
       value.microsecond,
     );
-  }
-
-  int _lastDayOfMonth(int year, int month) {
-    return DateTime(year, month + 1, 0).day;
   }
 }
 

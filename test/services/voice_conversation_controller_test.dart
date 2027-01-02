@@ -1521,7 +1521,8 @@ void main() {
 
     for (final (eventHour, shouldSave) in [(10, false), (14, true)]) {
       test('P6c round10h last-mentioned source clock: $shouldSave', () {
-        final today = _dateAt(planflowNow(), 0, 8);
+        // banned-ok: A fixed clock exercises the January search window rollover.
+        final today = DateTime(2027, 1, 2, 8);
         final event = _event('named', '단기렌트', _dateAt(today, 0, eventHour));
         final controller = VoiceConversationController(
           events: [event],
