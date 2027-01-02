@@ -1,7 +1,9 @@
 """Offline state-machine tests for exact App Store review submission."""
 
 import importlib.util
+import json
 import pathlib
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
@@ -222,6 +224,89 @@ class SubmissionTests(unittest.TestCase):
         self.assertFalse(asc._parser().parse_args(base).allow_overwrite_release_notes)
         self.assertTrue(asc._parser().parse_args(base + ["--allow-overwrite-release-notes"])
                         .allow_overwrite_release_notes)
+
+    def run_submit_with_notes_doc(self, fake, notes_extra, *, notes_version="1.1.3", whats_new="new release notes"):
+        client = asc.AscClient("fixture-token", fake)
+        notes = {"version": notes_version, "localizations": {"ko": whats_new}}
+        notes.update(notes_extra)
+        return client, asc.submit(client, "com.example.app", "1.1.3", "55", whats_new=notes,
+                                  marketing_url="https://fluxstudio.co.kr", dry_run=False,
+                                  sleep=lambda _: None, max_polls=1)
+
+    def test_notes_file_opt_in_overwrites_different_existing_notes(self):
+        # App Store Connect copies the previous version's whatsNew into a new
+        # version. The version-bound release-notes JSON carries the explicit
+        # "allowOverwriteExisting": true opt-in so the existing workflows do not
+        # need a CLI flag to replace that copied text.
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "previous release notes"
+        client, result = self.run_submit_with_notes_doc(fake, {"allowOverwriteExisting": True})
+        self.assertEqual(result["marker"], "APP_STORE_SUBMITTED")
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "new release notes")
+        self.assertIn(("PATCH", "/appStoreVersionLocalizations/l1"), fake.writes)
+        self.assertEqual(client.writes, len(fake.writes))
+
+    def test_notes_file_opt_in_false_still_fails_closed(self):
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "previous release notes"
+        with self.assertRaisesRegex(asc.SubmissionError, "BLOCKED_RELEASE_NOTES_MISMATCH"):
+            self.run_submit_with_notes_doc(fake, {"allowOverwriteExisting": False})
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "previous release notes")
+
+    def test_notes_file_opt_in_must_be_boolean(self):
+        for bad in ("true", 1, None):
+            with self.subTest(value=bad):
+                fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+                fake.localization["attributes"]["whatsNew"] = "previous release notes"
+                with self.assertRaisesRegex(asc.SubmissionError,
+                                            "BLOCKED_RELEASE_NOTES: allowOverwriteExisting must be a boolean"):
+                    self.run_submit_with_notes_doc(fake, {"allowOverwriteExisting": bad})
+                self.assertEqual(fake.writes, [])
+                self.assertEqual(fake.localization["attributes"]["whatsNew"], "previous release notes")
+
+    def test_notes_file_opt_in_still_requires_version_matched_notes(self):
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "previous release notes"
+        with self.assertRaisesRegex(asc.SubmissionError, "BLOCKED_RELEASE_NOTES: provide version-matched"):
+            self.run_submit_with_notes_doc(fake, {"allowOverwriteExisting": True}, notes_version="1.1.2")
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "previous release notes")
+
+    def test_notes_file_opt_in_still_blocks_marketing_url_mismatch(self):
+        fake = FakeAsc(target_state="PREPARE_FOR_SUBMISSION")
+        fake.localization["attributes"]["whatsNew"] = "previous release notes"
+        fake.localization["attributes"]["marketingUrl"] = "https://other.example"
+        with self.assertRaisesRegex(asc.SubmissionError, "BLOCKED_MARKETING_URL_MISMATCH"):
+            self.run_submit_with_notes_doc(fake, {"allowOverwriteExisting": True})
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.localization["attributes"]["whatsNew"], "previous release notes")
+        self.assertEqual(fake.localization["attributes"]["marketingUrl"], "https://other.example")
+
+    def test_load_release_notes_forwards_opt_in_and_rejects_malformed_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "notes.json"
+            path.write_text(json.dumps({"version": "1.1.3", "whatsNew": {"ko": "notes"},
+                                        "allowOverwriteExisting": True}), encoding="utf-8")
+            self.assertEqual(asc._load_release_notes(str(path)),
+                             {"version": "1.1.3", "localizations": {"ko": "notes"},
+                              "allowOverwriteExisting": True})
+            path.write_text(json.dumps({"version": "1.1.3", "whatsNew": {"ko": "notes"}}), encoding="utf-8")
+            self.assertEqual(asc._load_release_notes(str(path)),
+                             {"version": "1.1.3", "localizations": {"ko": "notes"}})
+            path.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+            with self.assertRaisesRegex(asc.SubmissionError, "BLOCKED_RELEASE_NOTES"):
+                asc._load_release_notes(str(path))
+
+    def test_release_notes_config_keeps_explicit_opt_in_and_version_text(self):
+        # The committed release-notes file is the single opt-in source for the
+        # automated and manual workflows: dropping the boolean or binding it to
+        # a wrong version would bring back BLOCKED_RELEASE_NOTES_MISMATCH.
+        notes = asc._load_release_notes(str(ROOT / "config" / "store" / "ios-release-notes.json"))
+        self.assertRegex(notes["version"], r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+        self.assertIs(notes.get("allowOverwriteExisting"), True)
+        self.assertIsInstance(notes["localizations"].get("ko"), str)
+        self.assertTrue(notes["localizations"]["ko"].strip())
 
     def test_partial_submission_retry_reuses_existing_exact_item(self):
         submission = {"type": "reviewSubmissions", "id": "s1", "attributes": {"state": "READY_FOR_REVIEW"}}
