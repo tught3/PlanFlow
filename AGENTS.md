@@ -69,14 +69,14 @@ the guards, and measure applied/total with zero missing as the goal.
 <!-- FINISH-RULE-V2:END -->
 
 <!-- IMPL-ROUTING-GUARD:START -->
-## Implementation routing by Codex quota (all projects)
+## Implementation routing: unit split by difficulty (all projects)
 - Before starting implementation, check the route:
   python E:\FluxStudio\.tools\direct-takeover\impl_routing.py check --task "<task summary>" [--difficulty low|normal|high]
-- Codex weekly remaining >= 10%: Codex implements (as before).
-- Codex remaining < 10%: low/normal difficulty implementation goes to
-  MiniMax; high difficulty (structure/security/payment/concurrency/
-  global scope) stays with Codex. Decide at task start only; never
-  switch in-progress work. When quota recovers, routing returns.
+- Always split implementation units by difficulty, regardless of
+  Codex remaining: low/medium/normal difficulty goes to MiniMax;
+  high difficulty (structure/security/payment/concurrency/global
+  scope) goes to Codex. Decide at task start only; never switch
+  in-progress work.
 - Lane fallback (OR): MiniMax remaining also < 10% sends low/normal to
   GLM (GLM-5.3-Flash); Codex exhausted (0%) sends high to GLM (GLM-5.3
   high, then GLM-5.4 high on failure). GLM implementation never
